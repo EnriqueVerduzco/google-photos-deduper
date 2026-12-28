@@ -80,11 +80,11 @@ describe.each([
     await second()
     await settle()
     command("healthCheck", "h1")
-    await settle()
 
-    expect(relayed()).toEqual([
+    // Delivery takes several hops, so wait for it rather than a fixed delay.
+    await vi.waitFor(() => expect(relayed()).toEqual([
       expect.objectContaining({ command: "healthCheck", requestId: "h1", success: true }),
-    ])
+    ]))
   })
 })
 
@@ -93,11 +93,10 @@ describe("handshake", () => {
     await loadBridge()
     command("healthCheck", "early")
     await loadCommands()
-    await settle()
 
-    expect(relayed()).toEqual([
+    await vi.waitFor(() => expect(relayed()).toEqual([
       expect.objectContaining({ requestId: "early", success: true }),
-    ])
+    ]))
   })
 
   it("fails a queued command clearly and never runs it late", async () => {
