@@ -104,6 +104,82 @@ interface ActiveScanEntry {
   mediaFetch?: MediaFetchLog
   thumbnailDownloads?: ThumbnailDownloadMetrics
   stableEstimates: StableEstimate[]
+  /** Tab that owns the scan; used only where Web Locks are unavailable. */
+  owner?: string
+  updatedAt?: number
+}
+
+// ============================================================
+// Cross-tab coordination
+// ============================================================
+
+const LOG_LOCK = "gpd-scan-log"
+const SCAN_LOCK_PREFIX = "gpd-scan:"
+// Without Web Locks, another tab's entry this old is considered abandoned
+const ABANDONED_MS = 60 * 60 * 1000
+
+let queue: Promise<unknown> = Promise.resolve()
+
+/** Serializes every read-modify-write of the log keys, across tabs if possible. */
+function withLogLock(task: () => Promise<void>): Promise<void> {
+  const locks = globalThis.navigator?.locks
+  if (locks) return locks.request(LOG_LOCK, task) as Promise<void>
+  const result = queue.then(task)
+  queue = result.catch(() => {})
+  return result
+}
+
+/** Survives a reload of this tab, and differs between tabs. */
+function tabId(): string {
+  try {
+    let id = sessionStorage.getItem("gpdTabId")
+    if (!id) {
+      id = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+      sessionStorage.setItem("gpdTabId", id)
+    }
+    return id
+  } catch {
+    return "unknown"
+  }
+}
+
+/** Active scans by scan id. */
+async function readActive(): Promise<Record<string, ActiveScanEntry>> {
+  const stored = await chrome.storage.local.get(ACTIVE_KEY)
+  const value = stored[ACTIVE_KEY]
+  if (!value) return {}
+  // Earlier versions stored a single unscoped entry
+  return "startedAt" in value ? { legacy: value } : { ...value }
+}
+
+async function writeActive(active: Record<string, ActiveScanEntry>): Promise<void> {
+  if (Object.keys(active).length) {
+    await chrome.storage.local.set({ [ACTIVE_KEY]: active })
+  } else {
+    await chrome.storage.local.remove(ACTIVE_KEY)
+  }
+}
+
+async function appendLog(entry: ScanLogEntry): Promise<void> {
+  const stored = await chrome.storage.local.get(LOG_KEY)
+  const logs: ScanLogEntry[] = stored[LOG_KEY] ?? []
+  logs.push(entry)
+  if (logs.length > MAX_ENTRIES) logs.splice(0, logs.length - MAX_ENTRIES)
+  await chrome.storage.local.set({ [LOG_KEY]: logs })
+}
+
+async function isScanLive(id: string, entry: ActiveScanEntry): Promise<boolean> {
+  const locks = globalThis.navigator?.locks
+  if (locks) {
+    return locks.request(
+      SCAN_LOCK_PREFIX + id,
+      { ifAvailable: true },
+      async (lock) => lock === null
+    )
+  }
+  // Entries without an owner predate scoping
+  return !!entry.owner && entry.owner !== tabId() &&
+    Date.now() - (entry.updatedAt ?? entry.startedAt) < ABANDONED_MS
 }
 
 // ============================================================
@@ -121,30 +197,40 @@ interface ActiveScanEntry {
  */
 export class ScanLogger {
   private active: ActiveScanEntry | null = null
+  private id = ""
+  private releaseScanLock: (() => void) | null = null
 
   /**
-   * Call on app mount. If there is an active entry, the page reloaded during a
-   * scan — commit it as "killed_by_reload" so the partial data is not lost.
+   * Call on app mount. An active entry whose tab is no longer running it means
+   * the page reloaded or closed during a scan — commit it as "killed_by_reload"
+   * so the partial data is not lost. Scans live in other tabs are left alone.
    */
   async recoverStale(): Promise<void> {
     try {
-      const stored = await chrome.storage.local.get(ACTIVE_KEY)
-      const stale = stored[ACTIVE_KEY] as ActiveScanEntry | undefined
-      if (!stale) return
-      console.log(
-        "[GPD] scan-log: stale active entry found — page reloaded during scan"
-      )
-      await this._commit({
-        timestamp: Date.now(),
-        status: "killed_by_reload",
-        totalItems: stale.totalItems,
-        candidates: stale.candidates,
-        cacheHits: stale.cacheHits,
-        phaseTimings: stale.phaseTimings,
-        thumbnailDownloads: stale.thumbnailDownloads,
-        mediaFetch: stale.mediaFetch,
-        totalMs: Date.now() - stale.startedAt,
-        stableEstimates: stale.stableEstimates
+      await withLogLock(async () => {
+        const active = await readActive()
+        let recovered = false
+        for (const [id, stale] of Object.entries(active)) {
+          if (await isScanLive(id, stale)) continue
+          console.log(
+            "[GPD] scan-log: stale active entry found — page reloaded during scan"
+          )
+          await appendLog({
+            timestamp: Date.now(),
+            status: "killed_by_reload",
+            totalItems: stale.totalItems,
+            candidates: stale.candidates,
+            cacheHits: stale.cacheHits,
+            phaseTimings: stale.phaseTimings,
+            thumbnailDownloads: stale.thumbnailDownloads,
+            mediaFetch: stale.mediaFetch,
+            totalMs: Date.now() - stale.startedAt,
+            stableEstimates: stale.stableEstimates
+          })
+          delete active[id]
+          recovered = true
+        }
+        if (recovered) await writeActive(active)
       })
     } catch {
       /* non-critical */
@@ -152,18 +238,50 @@ export class ScanLogger {
   }
 
   /** Start a new active entry before fetching library metadata. */
-  async start(totalItems: number, startedAt = Date.now()): Promise<void> {
+  async start(
+    totalItems: number,
+    startedAt = Date.now(),
+    id = `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  ): Promise<void> {
+    this.releaseScanLock?.()
+    this.id = id
     this.active = {
       startedAt,
       totalItems,
       candidates: 0,
       cacheHits: 0,
       phaseTimings: {},
-      stableEstimates: []
+      stableEstimates: [],
+      owner: tabId()
     }
-    await chrome.storage.local
-      .set({ [ACTIVE_KEY]: this.active })
-      .catch(() => {})
+    // Held until finalize (or page teardown) to mark the scan as live
+    await this.holdScanLock(id)
+    await this.persist()
+  }
+
+  private async holdScanLock(id: string): Promise<void> {
+    const locks = globalThis.navigator?.locks
+    if (!locks) return
+    await new Promise<void>((granted) => {
+      locks
+        .request(SCAN_LOCK_PREFIX + id, () => new Promise<void>((release) => {
+          this.releaseScanLock = release
+          granted()
+        }))
+        .catch(() => granted())
+    })
+  }
+
+  private persist(): Promise<void> {
+    const entry = this.active
+    const id = this.id
+    if (!entry) return Promise.resolve()
+    entry.updatedAt = Date.now()
+    return withLogLock(async () => {
+      const active = await readActive()
+      active[id] = entry
+      await writeActive(active)
+    }).catch(() => {})
   }
 
   /**
@@ -174,16 +292,14 @@ export class ScanLogger {
     if (!this.active) return
     this.active.candidates = info.candidates
     this.active.cacheHits = info.cacheHits
-    chrome.storage.local.set({ [ACTIVE_KEY]: this.active }).catch(() => {})
+    void this.persist()
   }
 
   /** Called after each phase completes. Persists so page reloads capture partial data. */
   async phaseComplete(phase: keyof PhaseTimings, ms: number): Promise<void> {
     if (!this.active) return
     this.active.phaseTimings[phase] = ms
-    await chrome.storage.local
-      .set({ [ACTIVE_KEY]: this.active })
-      .catch(() => {})
+    await this.persist()
   }
 
   /** Step 1 timing is independent of thumbnail downloading and detection. */
@@ -192,7 +308,7 @@ export class ScanLogger {
     this.active.mediaFetch = metrics
     this.active.phaseTimings.fetchMediaItemsMs = metrics.totalFetchMs
     if (totalItems !== undefined) this.active.totalItems = totalItems
-    await chrome.storage.local.set({ [ACTIVE_KEY]: this.active }).catch(() => {})
+    await this.persist()
   }
 
   /** Persist the completed thumbnail phase's reliability and throughput data. */
@@ -201,16 +317,14 @@ export class ScanLogger {
   ): Promise<void> {
     if (!this.active) return
     this.active.thumbnailDownloads = metrics
-    await chrome.storage.local
-      .set({ [ACTIVE_KEY]: this.active })
-      .catch(() => {})
+    await this.persist()
   }
 
   /** Called by StabilityTracker when a stable estimate is reached for a phase. */
   recordStableEstimate(est: StableEstimate): void {
     if (!this.active) return
     this.active.stableEstimates.push(est)
-    chrome.storage.local.set({ [ACTIVE_KEY]: this.active }).catch(() => {})
+    void this.persist()
   }
 
   /** Finalize the scan with a terminal status. Must be called on every exit path. */
@@ -220,8 +334,11 @@ export class ScanLogger {
   ): Promise<void> {
     if (!this.active) return
     const active = this.active
+    const id = this.id
+    const release = this.releaseScanLock
     this.active = null
-    await this._commit({
+    this.releaseScanLock = null
+    await this._commit(id, {
       timestamp: Date.now(),
       status,
       totalItems: active.totalItems,
@@ -234,16 +351,17 @@ export class ScanLogger {
       stableEstimates: active.stableEstimates,
       ...extra
     })
+    release?.()
   }
 
-  private async _commit(entry: ScanLogEntry): Promise<void> {
+  private async _commit(id: string, entry: ScanLogEntry): Promise<void> {
     try {
-      const stored = await chrome.storage.local.get(LOG_KEY)
-      const logs: ScanLogEntry[] = stored[LOG_KEY] ?? []
-      logs.push(entry)
-      if (logs.length > MAX_ENTRIES) logs.splice(0, logs.length - MAX_ENTRIES)
-      await chrome.storage.local.set({ [LOG_KEY]: logs })
-      await chrome.storage.local.remove(ACTIVE_KEY)
+      await withLogLock(async () => {
+        await appendLog(entry)
+        const active = await readActive()
+        delete active[id]
+        await writeActive(active)
+      })
     } catch {
       /* non-critical */
     }

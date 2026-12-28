@@ -310,7 +310,7 @@ it("does not send a fetch command if cancelled while starting the scan log", asy
   let finishLog!: () => void
   const original = storage.set.getMockImplementation()!
   storage.set.mockImplementation(async (values) => {
-    if (values.scanLogActive) await new Promise<void>((resolve) => { finishLog = resolve })
+    if (values.scanLogActive && !finishLog) await new Promise<void>((resolve) => { finishLog = resolve })
     await original(values)
   })
   try {

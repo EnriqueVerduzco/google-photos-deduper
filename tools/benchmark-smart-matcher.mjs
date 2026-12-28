@@ -2,7 +2,7 @@ import { build } from "esbuild"
 
 const compiled = await build({
   stdin: {
-    contents: 'export { detectSmartBucket } from "./lib/smart-matcher.ts"',
+    contents: 'export { detectSmartBucket, splitCompleteLinkage } from "./lib/smart-matcher.ts"',
     resolveDir: process.cwd()
   },
   bundle: true,
@@ -10,7 +10,7 @@ const compiled = await build({
   platform: "node",
   format: "esm"
 })
-const { detectSmartBucket } = await import(
+const { detectSmartBucket, splitCompleteLinkage } = await import(
   `data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString("base64")}`
 )
 const n = 512,
@@ -42,7 +42,11 @@ function reference() {
     if (!groups.has(root)) groups.set(root, [])
     groups.get(root).push(i)
   }
-  return [...groups.values()].filter((group) => group.length >= 2)
+  return splitCompleteLinkage([...groups.values()], (a, b) => {
+    let dot = 0
+    for (let k = 0; k < dim; k++) dot += rows[a][k] * rows[b][k]
+    return dot >= threshold
+  })
 }
 reference()
 detectSmartBucket(rows, threshold)

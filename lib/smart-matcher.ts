@@ -28,6 +28,28 @@ export function smartMatches(
   return dot >= threshold
 }
 
+/**
+ * Split candidate groups so every pair of members matches (complete linkage).
+ * Greedy and deterministic: in candidate order, an item joins the first group
+ * whose members it all matches, else starts its own. Singletons are dropped.
+ */
+export function splitCompleteLinkage(
+  candidates: number[][],
+  matches: (a: number, b: number) => boolean
+): number[][] {
+  return candidates.flatMap((candidate) => {
+    const groups: number[][] = []
+    for (const item of candidate) {
+      const group = groups.find((g) =>
+        g.every((member) => matches(member, item))
+      )
+      if (group) group.push(item)
+      else groups.push([item])
+    }
+    return groups.filter((group) => group.length >= 2)
+  })
+}
+
 export function detectSmartBucket(
   rows: Float32Array[],
   threshold: number
@@ -61,5 +83,8 @@ export function detectSmartBucket(
     if (!components.has(root)) components.set(root, [])
     components.get(root)!.push(i)
   }
-  return [...components.values()].filter((group) => group.length >= 2)
+  // Components can chain unlike items (A~B~C); split them before returning.
+  return splitCompleteLinkage([...components.values()], (a, b) =>
+    smartMatches(rows[a], rows[b], threshold, norms[a], norms[b])
+  )
 }

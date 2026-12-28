@@ -82,20 +82,67 @@ describe("fetchThumbnails", () => {
       })
     )
 
-    const { blobs, metrics } = await fetchThumbnails(makeItems(3), new Set())
+    vi.useFakeTimers()
+    const pending = fetchThumbnails(makeItems(3), new Set())
+    await vi.runAllTimersAsync()
+    const { blobs, metrics } = await pending
 
     expect(blobs[0]).toBeInstanceOf(Blob)
     expect(blobs[1]).toBeNull()
     expect(blobs[2]).toBeNull()
     expect(metrics).toMatchObject({
-      attempts: 7,
+      attempts: 8,
       successes: 1,
       failures: 2,
       httpStatusFailures: 3,
       throttledResponses: 1,
       timeouts: 0,
-      retries: 4
+      retries: 5
     })
+  })
+
+  it.each([
+    ["5", 5000],
+    ["3600", 30_000]
+  ])("honors Retry-After %s, bounded", async (header, wait) => {
+    vi.useFakeTimers()
+    const fetch = vi.fn().mockResolvedValue(okResponse())
+    fetch.mockResolvedValueOnce({
+      ...errorResponse(429),
+      headers: new Headers({ "Retry-After": header })
+    })
+    vi.stubGlobal("fetch", fetch)
+
+    const pending = fetchThumbnails(makeItems(1), new Set())
+    await vi.advanceTimersByTimeAsync(wait - 1)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+
+    expect((await pending).metrics.successes).toBe(1)
+  })
+
+  it("reduces concurrency after being throttled", async () => {
+    let calls = 0,
+      inFlight = 0,
+      maxAfterThrottle = 0
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        const call = ++calls
+        inFlight++
+        if (call > 16)
+          maxAfterThrottle = Math.max(maxAfterThrottle, inFlight)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        inFlight--
+        return call <= 16 ? errorResponse(429) : okResponse()
+      })
+    )
+    vi.useFakeTimers()
+    const pending = fetchThumbnails(makeItems(40), new Set())
+    await vi.runAllTimersAsync()
+
+    expect((await pending).metrics.successes).toBe(40)
+    expect(maxAfterThrottle).toBeLessThanOrEqual(8)
   })
 
   it("counts timed-out attempts and stops after the retry bound", async () => {
@@ -115,19 +162,15 @@ describe("fetchThumbnails", () => {
     )
 
     const pending = fetchThumbnails(makeItems(1), new Set())
-    await vi.advanceTimersByTimeAsync(8000)
-    await vi.advanceTimersByTimeAsync(100)
-    await vi.advanceTimersByTimeAsync(8000)
-    await vi.advanceTimersByTimeAsync(200)
-    await vi.advanceTimersByTimeAsync(8000)
+    await vi.runAllTimersAsync()
 
     const { metrics } = await pending
     expect(metrics).toMatchObject({
-      attempts: 3,
+      attempts: 4,
       successes: 0,
       failures: 1,
-      timeouts: 3,
-      retries: 2,
+      timeouts: 4,
+      retries: 3,
     })
   })
 

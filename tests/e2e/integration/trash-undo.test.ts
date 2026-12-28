@@ -102,17 +102,13 @@ test("persists whole-group trash, warns before keeping no copy, and supports und
   await page.reload()
   await expect(page.getByRole("button", { name: "Keep the best photo in this group" })).toHaveAttribute("aria-pressed", "true")
 
-  await stub.evaluate(() => {
-    window.addEventListener("message", (event) => {
-      if (event.data?.app === "GPD" && event.data?.action === "gptkCommand" && event.data?.command === "trashItems")
-        (window as any).__wholeGroupTrash = event.data.args
-    })
-  })
   await page.getByRole("button", { name: "Move 2 Duplicates to Trash" }).click()
   await expect(page.getByRole("dialog")).toContainText("no copy will be kept")
   await page.getByRole("button", { name: "Move to Trash", exact: true }).click()
   await expect(page.getByText(/moved to trash/i)).toBeVisible()
-  const requested = await stub.evaluate(() => (window as any).__wholeGroupTrash)
+  const requested = await stub.evaluate(
+    () => (window as any).__gptkCommands.find((m: any) => m.command === "trashItems").args
+  )
   expect(requested.mediaKeysToTrash).toEqual(groups[0].mediaKeys)
   expect(requested.dedupKeys).toEqual(groups[0].mediaKeys.map((key) => mediaItems[key].dedupKey))
   await page.getByRole("button", { name: "Undo", exact: true }).click()
@@ -234,13 +230,9 @@ test("shows error state when trashItems fails", async () => {
   await page.getByRole("button", { name: /Move \d+ Duplicates? to Trash/i }).click()
   await page.getByRole("button", { name: /Move to Trash/i }).last().click()
 
-  // TRASH_ERROR dispatches { status: "disconnected", error: "HTTP 504" }.
-  // The disconnected state shows the error string in an Alert and a "Retry Connection" button.
-  await expect(
-    page.getByRole("button", { name: /Retry Connection/i })
-  ).toBeVisible({ timeout: 10_000 })
-  // The raw error from the stub is surfaced in the Alert
-  await expect(page.getByText("HTTP 504")).toBeVisible()
+  // Results stay up, with a warning that the outcome is unknown.
+  await expect(page.getByText(/Trash interrupted: HTTP 504/)).toBeVisible({ timeout: 10_000 })
+  await expect(page.getByText(/is unknown/)).toBeVisible()
 
   await stub.close()
   await page.close()

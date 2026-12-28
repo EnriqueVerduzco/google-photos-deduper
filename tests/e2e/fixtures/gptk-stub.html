@@ -8,10 +8,11 @@
   The extension's bridge content script (google-photos-bridge.ts) is injected
   automatically because this page's URL matches the content script's "matches"
   pattern. The bridge relays:
-    - gptkCommand  →  chrome.runtime.sendMessage → window.postMessage (incoming here)
-    - gptkResult   →  window.postMessage → chrome.runtime.sendMessage (outgoing here)
+    - gptkCommand  →  chrome.runtime.sendMessage → MessagePort (incoming here)
+    - gptkResult   →  MessagePort → chrome.runtime.sendMessage (outgoing here)
 
-  This stub listens for gptkCommand messages on window and replies with
+  This stub performs the same handshake as google-photos-commands.js, records
+  received commands in window.__gptkCommands, and replies over the port with
   pre-programmed gptkResult / gptkProgress responses. Override behaviour
   by setting window.__gptkOverrides before navigation or via page.evaluate().
 
@@ -59,7 +60,7 @@
     }
 
     function reply(command, requestId, data) {
-      window.postMessage({
+      bridgePort.postMessage({
         app: APP_ID,
         action: "gptkResult",
         command,
@@ -70,7 +71,7 @@
     }
 
     function replyError(command, requestId, error) {
-      window.postMessage({
+      bridgePort.postMessage({
         app: APP_ID,
         action: "gptkResult",
         command,
@@ -81,7 +82,7 @@
     }
 
     function progress(command, requestId, itemsProcessed) {
-      window.postMessage({
+      bridgePort.postMessage({
         app: APP_ID,
         action: "gptkProgress",
         command,
@@ -100,7 +101,7 @@
     function replyChunked(command, requestId, items) {
       const totalChunks = Math.max(1, Math.ceil(items.length / RESULT_CHUNK_SIZE))
       for (let i = 0; i < totalChunks; i++) {
-        window.postMessage({
+        bridgePort.postMessage({
           app: APP_ID,
           action: "gptkResultChunk",
           command,
@@ -167,10 +168,12 @@
       reply(command, requestId, {})
     }
 
-    window.addEventListener("message", async (event) => {
-      if (event.source !== window) return
-      const msg = event.data
+    let bridgePort = null
+    window.__gptkCommands = []
+
+    async function handleCommand({ data: msg }) {
       if (!msg || msg.app !== APP_ID || msg.action !== "gptkCommand") return
+      window.__gptkCommands.push(msg)
 
       const { command, requestId, args } = msg
 
@@ -197,7 +200,23 @@
           }
         }
       }
+    }
+
+    function announceReady() {
+      window.postMessage({ app: APP_ID, action: "gptkReady" })
+    }
+
+    window.addEventListener("message", (event) => {
+      if (event.source !== window || event.data?.app !== APP_ID) return
+      if (event.data.action === "gptkHello") {
+        if (!bridgePort) announceReady()
+      } else if (event.data.action === "gptkConnect" && !bridgePort) {
+        bridgePort = event.ports[0]
+        bridgePort.onmessage = handleCommand
+        bridgePort.postMessage({ app: APP_ID, action: "gptkConnected" })
+      }
     })
+    announceReady()
 
     console.log("[GPD stub] GPTK stub page loaded — ready for gptkCommand messages")
   </script>

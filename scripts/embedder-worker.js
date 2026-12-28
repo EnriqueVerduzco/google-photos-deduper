@@ -4041,6 +4041,73 @@
     return Math.fround(dot);
   }
 
+  // lib/smart-matcher.ts
+  function smartMatches(a2, b2, threshold, normA, normB) {
+    const limit = normA + normB - 2 * threshold;
+    const guard = Math.max(
+      1e-7,
+      (normA + normB + Math.abs(2 * threshold)) * Number.EPSILON * a2.length * 32
+    );
+    if (Number.isFinite(limit) && Number.isFinite(guard)) {
+      let distance = 0;
+      for (let start = 0; start < a2.length; start += 16) {
+        for (let k2 = start; k2 < Math.min(start + 16, a2.length); k2++) {
+          const d2 = a2[k2] - b2[k2];
+          distance += d2 * d2;
+        }
+        if (distance > limit + guard) return false;
+      }
+    }
+    let dot = 0;
+    for (let k2 = 0; k2 < a2.length; k2++) dot += a2[k2] * b2[k2];
+    return dot >= threshold;
+  }
+  function splitCompleteLinkage(candidates, matches) {
+    return candidates.flatMap((candidate) => {
+      const groups = [];
+      for (const item of candidate) {
+        const group = groups.find(
+          (g2) => g2.every((member) => matches(member, item))
+        );
+        if (group) group.push(item);
+        else groups.push([item]);
+      }
+      return groups.filter((group) => group.length >= 2);
+    });
+  }
+  function detectSmartBucket(rows, threshold) {
+    const parent = rows.map((_2, i2) => i2);
+    const find = (index) => {
+      let root = index;
+      while (parent[root] !== root) root = parent[root];
+      while (parent[index] !== index) {
+        const next = parent[index];
+        parent[index] = root;
+        index = next;
+      }
+      return root;
+    };
+    const norms = rows.map((row) => {
+      let norm = 0;
+      for (let k2 = 0; k2 < row.length; k2++) norm += row[k2] * row[k2];
+      return norm;
+    });
+    for (let i2 = 0; i2 < rows.length; i2++)
+      for (let j2 = i2 + 1; j2 < rows.length; j2++)
+        if (find(i2) !== find(j2) && smartMatches(rows[i2], rows[j2], threshold, norms[i2], norms[j2]))
+          parent[find(i2)] = find(j2);
+    const components = /* @__PURE__ */ new Map();
+    for (let i2 = 0; i2 < rows.length; i2++) {
+      const root = find(i2);
+      if (!components.has(root)) components.set(root, []);
+      components.get(root).push(i2);
+    }
+    return splitCompleteLinkage(
+      [...components.values()],
+      (a2, b2) => smartMatches(rows[a2], rows[b2], threshold, norms[a2], norms[b2])
+    );
+  }
+
   // lib/top-k.ts
   function topK(arr, k2) {
     const n2 = arr.length;
@@ -4237,6 +4304,19 @@
         if (performance.now() - lastYield >= 32) await pause();
       }
     }
+    const matched = neighbors.slice();
+    const matches = (a2, b2) => {
+      const row = matched[a2];
+      let low = 0;
+      let high = row.length - 1;
+      while (low <= high) {
+        const mid = low + high >> 1;
+        if (row[mid] === b2) return true;
+        if (row[mid] < b2) low = mid + 1;
+        else high = mid - 1;
+      }
+      return false;
+    };
     let sortMaxSize = Math.min(50, n2);
     let scratch;
     for (let i2 = 0; i2 < n2; i2++) {
@@ -4286,66 +4366,17 @@
       if (performance.now() - lastYield >= 32) await pause();
     }
     groups.sort((a2, b2) => b2.length - a2.length);
+    const linked = splitCompleteLinkage(groups, matches);
+    linked.sort((a2, b2) => b2.length - a2.length);
     signal?.throwIfAborted();
     onProgress?.(total, total);
-    return groups;
-  }
-
-  // lib/smart-matcher.ts
-  function smartMatches(a2, b2, threshold, normA, normB) {
-    const limit = normA + normB - 2 * threshold;
-    const guard = Math.max(
-      1e-7,
-      (normA + normB + Math.abs(2 * threshold)) * Number.EPSILON * a2.length * 32
-    );
-    if (Number.isFinite(limit) && Number.isFinite(guard)) {
-      let distance = 0;
-      for (let start = 0; start < a2.length; start += 16) {
-        for (let k2 = start; k2 < Math.min(start + 16, a2.length); k2++) {
-          const d2 = a2[k2] - b2[k2];
-          distance += d2 * d2;
-        }
-        if (distance > limit + guard) return false;
-      }
-    }
-    let dot = 0;
-    for (let k2 = 0; k2 < a2.length; k2++) dot += a2[k2] * b2[k2];
-    return dot >= threshold;
-  }
-  function detectSmartBucket(rows, threshold) {
-    const parent = rows.map((_2, i2) => i2);
-    const find = (index) => {
-      let root = index;
-      while (parent[root] !== root) root = parent[root];
-      while (parent[index] !== index) {
-        const next = parent[index];
-        parent[index] = root;
-        index = next;
-      }
-      return root;
-    };
-    const norms = rows.map((row) => {
-      let norm = 0;
-      for (let k2 = 0; k2 < row.length; k2++) norm += row[k2] * row[k2];
-      return norm;
-    });
-    for (let i2 = 0; i2 < rows.length; i2++)
-      for (let j2 = i2 + 1; j2 < rows.length; j2++)
-        if (find(i2) !== find(j2) && smartMatches(rows[i2], rows[j2], threshold, norms[i2], norms[j2]))
-          parent[find(i2)] = find(j2);
-    const components = /* @__PURE__ */ new Map();
-    for (let i2 = 0; i2 < rows.length; i2++) {
-      const root = find(i2);
-      if (!components.has(root)) components.set(root, []);
-      components.get(root).push(i2);
-    }
-    return [...components.values()].filter((group) => group.length >= 2);
+    return linked;
   }
 
   // lib/smart-match-cache.ts
   var DB_NAME = "gpd-smart-matches";
   var STORE = "buckets";
-  var ALGORITHM_VERSION = 1;
+  var ALGORITHM_VERSION = 2;
   var SmartMatchCache = class _SmartMatchCache {
     constructor(db) {
       __publicField(this, "db", db);
@@ -4498,17 +4529,21 @@
       self.postMessage({ type: "results", results }, transferables);
     }
     if (type === "detect") {
-      const { flatEmbeddings, n: n2, dim, threshold } = data;
-      const embeddings = [];
-      for (let i2 = 0; i2 < n2; i2++) {
-        embeddings.push(flatEmbeddings.subarray(i2 * dim, (i2 + 1) * dim));
-      }
-      const groups = await fullCommunityDetection(embeddings, threshold, {
-        onProgress: (current, total) => {
-          self.postMessage({ type: "detectionProgress", current, total });
+      try {
+        const { flatEmbeddings, n: n2, dim, threshold } = data;
+        const embeddings = [];
+        for (let i2 = 0; i2 < n2; i2++) {
+          embeddings.push(flatEmbeddings.subarray(i2 * dim, (i2 + 1) * dim));
         }
-      });
-      self.postMessage({ type: "detectionResults", groups });
+        const groups = await fullCommunityDetection(embeddings, threshold, {
+          onProgress: (current, total) => {
+            self.postMessage({ type: "detectionProgress", current, total });
+          }
+        });
+        self.postMessage({ type: "detectionResults", groups });
+      } catch (error) {
+        self.postMessage({ type: "detectionError", message: String(error) });
+      }
     }
     if (type === "detectSmart") {
       try {

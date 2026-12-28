@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest"
 
 import type { GpdMediaItem } from "../../lib/types"
+import { acceptFakeModel } from "../helpers/model-digest"
 
 let cleanup: (() => void) | undefined
 const items = (count: number): GpdMediaItem[] =>
@@ -13,6 +14,7 @@ const items = (count: number): GpdMediaItem[] =>
   }))
 beforeEach(() => {
   vi.resetModules()
+  acceptFakeModel()
   vi.stubGlobal("indexedDB", undefined)
   vi.stubGlobal("navigator", { hardwareConcurrency: 8 })
   vi.stubGlobal("chrome", { runtime: { getURL: (path: string) => path } })

@@ -10,6 +10,8 @@ import {
   isWholeGroupTrashed,
   toggleWholeGroupTrashed,
   countFullyTrashedGroups,
+  defaultKeptSet,
+  resolveKeptSet,
 } from "../../lib/kept-overrides"
 import type { DuplicateGroup } from "../../lib/types"
 
@@ -87,3 +89,23 @@ describe("countFullyTrashedGroups", () => {
     expect(n).toBe(0)
   })
 })
+
+describe("defaultKeptSet / resolveKeptSet", () => {
+  const group = { id: "g", mediaKeys: ["a", "b", "c"], originalMediaKey: "a", similarity: 0.99 };
+  const media = (mediaKey: string, isFavorite = false) => ({
+    mediaKey, dedupKey: mediaKey, thumb: "t", timestamp: 1, creationTimestamp: 1, isFavorite,
+  });
+
+  it("keeps all favorites, else a single item", () => {
+    const two = { a: media("a"), b: media("b", true), c: media("c", true) };
+    expect([...defaultKeptSet(group, two)]).toEqual(["b", "c"]);
+    const none = { a: media("a"), b: media("b"), c: media("c") };
+    expect(defaultKeptSet(group, none).size).toBe(1);
+  });
+
+  it("ignores an override naming none of the group's items, but honors an empty one", () => {
+    const fallback = new Set(["a"]);
+    expect(resolveKeptSet(new Set(["zz"]), group, fallback)).toBe(fallback);
+    expect(resolveKeptSet(new Set(), group, fallback).size).toBe(0);
+  });
+});

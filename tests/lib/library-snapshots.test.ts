@@ -85,8 +85,21 @@ it("keeps saved results intact when a newer scan updates the current account sna
     await loadLibrarySnapshot(old.mediaSnapshotId, "other@example.com")
   ).toBeNull()
 })
-it("preserves legacy inline results and prevents pending saves resurrecting cleared results", async () => {
+it("rejects results saved before the current grouping version", async () => {
+  const unversioned = {
+    accountEmail: "legacy@example.com",
+    mediaItems: { a: item("a") },
+    groups: [],
+    scanDate: 1,
+    totalItems: 1
+  }
+  expect(await hydrateSavedResults(unversioned)).toBeNull()
+  await persistSavedResults(unversioned)
+  expect(store.scanResults.groupingVersion).toBe(2)
+})
+it("preserves inline results and prevents pending saves resurrecting cleared results", async () => {
   const legacy = {
+    groupingVersion: 2,
     accountEmail: "legacy@example.com",
     mediaItems: { a: item("a") },
     groups: [],

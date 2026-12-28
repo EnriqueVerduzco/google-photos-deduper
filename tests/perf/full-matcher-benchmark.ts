@@ -7,6 +7,7 @@ import {
   fullCommunityDetection,
   type FullMatchStats
 } from "../../lib/full-matcher"
+import { splitCompleteLinkage } from "../../lib/smart-matcher"
 import { directedFullReference } from "../helpers/directed-full-reference"
 import { seededEmbeddings } from "../helpers/full-match-fixtures"
 
@@ -44,7 +45,14 @@ async function main() {
   const start = performance.now()
   const groups =
     mode === "directed"
-      ? await directedFullReference(rows, threshold, undefined, sample)
+      ? splitCompleteLinkage(
+          await directedFullReference(rows, threshold, undefined, sample),
+          (a, b) => {
+            let dot = 0
+            for (let k = 0; k < dim; k++) dot += rows[a][k] * rows[b][k]
+            return Math.fround(dot) >= threshold
+          }
+        ).sort((a, b) => b.length - a.length)
       : await fullCommunityDetection(rows, threshold, {
           onProgress: sample,
           stats

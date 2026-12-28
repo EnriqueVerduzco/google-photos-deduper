@@ -8,7 +8,7 @@
  * @vitest-environment happy-dom
  */
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach, beforeAll } from "vitest"
+import { describe, it, expect, vi, beforeEach, beforeAll, afterEach } from "vitest"
 import { APP_ID } from "../../lib/types"
 
 // ============================================================
@@ -413,6 +413,73 @@ describe("message filtering", () => {
   })
 })
 
+
+describe("pending command failure (M3)", () => {
+  async function send(command: string, requestId: string) {
+    mockChrome.tabs.query.mockImplementation((query: { url?: string }) => Promise.resolve([{ id: query?.url?.includes("photos.google.com") ? 70 : 71 }]))
+    mockChrome.tabs.sendMessage.mockResolvedValue(undefined)
+    dispatchMessage({ app: APP_ID, action: "gptkCommand", command, requestId, args: {} }, appSender())
+    await vi.advanceTimersByTimeAsync(1)
+  }
+  const failure = (requestId: string) =>
+    [71, expect.objectContaining({ action: "gptkResult", requestId, success: false })] as const
+
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+
+  it("fails a silent trash, restarting the limit on progress", async () => {
+    await send("trashItems", "slow")
+    await vi.advanceTimersByTimeAsync(300_000)
+    dispatchMessage({ app: APP_ID, action: "gptkProgress", requestId: "slow", itemsProcessed: 1 }, gpSender(70))
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(mockChrome.tabs.sendMessage).not.toHaveBeenCalledWith(...failure("slow"))
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(mockChrome.tabs.sendMessage).toHaveBeenCalledWith(...failure("slow"))
+    expect(mockChrome.tabs.sendMessage).toHaveBeenCalledWith(
+      70, expect.objectContaining({ command: "cancel", requestId: "slow" }))
+  })
+
+  it("fails pending commands when the Photos page unloads", async () => {
+    await send("restoreItems", "unload")
+    dispatchMessage({ app: APP_ID, action: "gpPageGone" }, gpSender(70))
+    expect(mockChrome.tabs.sendMessage).toHaveBeenCalledWith(...failure("unload"))
+  })
+
+  it("fails pending commands when the Photos tab closes", async () => {
+    await send("trashItems", "closed")
+    for (const listener of tabRemovedListeners) listener(70)
+    expect(mockChrome.tabs.sendMessage).toHaveBeenCalledWith(...failure("closed"))
+  })
+})
+
+describe("persisted routing (M4)", () => {
+  it("delivers a result to the app after the worker restarts", async () => {
+    const data: Record<string, unknown> = {}
+    const session = {
+      get: vi.fn(async (key: string) => ({ [key]: structuredClone(data[key]) })),
+      set: vi.fn(async (values: object) => { Object.assign(data, structuredClone(values)) }),
+    }
+    vi.stubGlobal("chrome", { ...mockChrome, storage: { session } })
+    mockChrome.tabs.query.mockImplementation((query: { url?: string }) => Promise.resolve([{ id: query?.url?.includes("photos.google.com") ? 80 : 81 }]))
+    mockChrome.tabs.sendMessage.mockResolvedValue(undefined)
+    const restart = async () => {
+      messageListeners.length = 0
+      vi.resetModules()
+      await import("../../background/index")
+    }
+    await restart()
+    dispatchMessage({ app: APP_ID, action: "gptkCommand", command: "getAllMediaItems", requestId: "kept", args: {} }, appSender())
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    await restart()
+    mockChrome.tabs.sendMessage.mockClear()
+    const result = { app: APP_ID, action: "gptkResult", command: "getAllMediaItems", requestId: "kept", success: true }
+    dispatchMessage(result, gpSender(80))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(mockChrome.tabs.sendMessage).toHaveBeenCalledWith(81, result)
+    vi.stubGlobal("chrome", mockChrome)
+  })
+})
 
 describe("media stream routing", () => {
   it("routes completion-before-pages, deduplicates deliveries, and cleans up only when complete", async () => {

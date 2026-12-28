@@ -521,14 +521,13 @@ describe("withinGroupDuplicates", () => {
     expect(groups).toHaveLength(0)
   })
 
-  it("handles transitive grouping: A~B and B~C → single group {A,B,C}", () => {
-    const base = l2normalize(new Float32Array(DIM).map(() => Math.random()))
+  it("does not chain: A~B and B~C but not A~C → only {A,B}", () => {
     const items = [makeItem("a", 1000), makeItem("b", 1000), makeItem("c", 1000)]
-    const embs = items.map(() => addNoise(new Float32Array(base), 0.001))
+    const embs = [0, 0.1, 0.2].map((x) => new Float32Array([Math.cos(x), Math.sin(x)]))
     const map = makeEmbeddingMap(items, embs)
     const groups = withinGroupDuplicates(items, map, THRESHOLD, 0)
-    expect(groups).toHaveLength(1)
-    expect(groups[0].mediaKeys).toHaveLength(3)
+    expect(groups.map((g) => g.mediaKeys)).toEqual([["a", "b"]])
+    expect(groups[0].similarity).toBeCloseTo(Math.cos(0.1), 6)
   })
 
   it("two independent similar pairs → two separate groups", () => {

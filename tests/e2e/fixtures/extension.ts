@@ -127,7 +127,7 @@ export async function injectScanResults(
     ({ groups, mediaItems, totalItems }) =>
       new Promise<void>((resolve) => {
         chrome.storage.local.set(
-          { scanResults: { groups, mediaItems, totalItems, scanDate: Date.now() } },
+          { scanResults: { groups, mediaItems, totalItems, scanDate: Date.now(), groupingVersion: 2 } },
           resolve
         )
       }),

@@ -2,6 +2,7 @@ import type { PlasmoCSConfig } from "plasmo"
 import { APP_ID } from "../lib/types"
 import type {
   AppMessage,
+  GptkCommandMessage,
   GptkResultChunkMessage,
   GptkResultMessage,
   GptkMediaPageMessage,
@@ -10,8 +11,12 @@ import type {
 
 // Bridge content script (ISOLATED world) for Google Photos pages.
 // Relays messages between:
-//   - MAIN world scripts (via window.postMessage) and
+//   - MAIN world scripts (via a private MessagePort) and
 //   - The extension service worker (via chrome.runtime messaging)
+//
+// Handshake, safe in either load order: the command script announces
+// "gptkReady" on load and in reply to our "gptkHello"; we answer with
+// "gptkConnect" carrying a port, and it confirms over that port.
 
 export const config: PlasmoCSConfig = {
   matches: ["https://photos.google.com/*"],
@@ -78,14 +83,18 @@ function forwardToServiceWorker(msg: AppMessage): void {
   }
 }
 
+// How long a command may wait for the handshake before it is failed.
+const CONNECT_TIMEOUT_MS = 10_000
+
+let port: MessagePort | null = null
+let queued: {
+  message: GptkCommandMessage
+  timer: ReturnType<typeof setTimeout>
+}[] = []
+
 // MAIN world -> service worker
 // Forward gptkResult, gptkResultChunk, gptkProgress, gptkLog messages.
-window.addEventListener("message", (event) => {
-  if (event.source !== window) return
-  const msg = event.data as AppMessage
-  if (msg?.app !== APP_ID) return
-
-  // Only forward GPTK result/progress/log messages to the service worker
+function relayFromPage(msg: AppMessage): void {
   if (
     msg.action === "gptkResult" ||
     msg.action === "gptkResultChunk" ||
@@ -96,6 +105,73 @@ window.addEventListener("message", (event) => {
   ) {
     forwardToServiceWorker(msg)
   }
+}
+
+function offerPort(): void {
+  const channel = new MessageChannel()
+  channel.port1.onmessage = ({ data }) => {
+    if (data?.app !== APP_ID) return
+    if (data.action === "gptkConnected") {
+      if (port) return
+      port = channel.port1
+      for (const { message, timer } of queued) {
+        clearTimeout(timer)
+        port.postMessage(message)
+      }
+      queued = []
+    } else if (port === channel.port1) {
+      relayFromPage(data as AppMessage)
+    }
+  }
+  window.postMessage(
+    { app: APP_ID, action: "gptkConnect" },
+    window.location.origin,
+    [channel.port2]
+  )
+}
+
+window.addEventListener("message", (event) => {
+  if (port || event.source !== window) return
+  if (event.data?.app === APP_ID && event.data.action === "gptkReady") {
+    offerPort()
+  }
+})
+
+function sendToPage(message: GptkCommandMessage): void {
+  if (port) {
+    port.postMessage(message)
+    return
+  }
+  const { command, requestId } = message
+  // A cancelled command that never left is simply dropped.
+  if (command === "cancel") {
+    queued = queued.filter((entry) => {
+      if (entry.message.requestId !== requestId) return true
+      clearTimeout(entry.timer)
+      return false
+    })
+    return
+  }
+  const timer = setTimeout(() => {
+    queued = queued.filter((entry) => entry.timer !== timer)
+    forwardToServiceWorker({
+      app: APP_ID,
+      action: "gptkResult",
+      command,
+      requestId,
+      success: false,
+      error:
+        "The Google Photos page scripts did not respond. Reload the Google Photos tab.",
+      // Nothing was sent, so no item has an unknown outcome.
+      data: { trashedKeys: [], unknownKeys: [], restoredKeys: [] },
+    } as GptkResultMessage)
+  }, CONNECT_TIMEOUT_MS)
+  queued.push({ message, timer })
+}
+
+// A reload or navigation kills any command running in this page.
+window.addEventListener("pagehide", () => {
+  forwardToServiceWorker({ app: APP_ID, action: "gpPageGone" })
 })
 
 // Service worker -> MAIN world
@@ -103,8 +179,11 @@ window.addEventListener("message", (event) => {
 chrome.runtime.onMessage.addListener((message: AppMessage) => {
   if (message?.app !== APP_ID) return
   if (message.action === "gptkCommand") {
-    window.postMessage(message)
+    sendToPage(message as GptkCommandMessage)
   }
 })
+
+// Prompts a command script that loaded first to announce itself again.
+window.postMessage({ app: APP_ID, action: "gptkHello" })
 
 console.log("GPD: Bridge content script loaded")

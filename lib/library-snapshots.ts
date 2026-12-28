@@ -89,7 +89,8 @@ export async function saveLibrarySnapshot(
     }
     for (const item of Object.values(mediaItems)) hot.set(item, nextStamp)
     return id
-  } catch {
+  } catch (error) {
+    console.warn("[GPD] library snapshot write failed", error)
     return null
   }
 }
@@ -125,9 +126,15 @@ export async function rememberSnapshotAccount(
   await new Promise<void>((resolve) => {
     const tx = db.transaction("accounts", "readwrite")
     tx.objectStore("accounts").put(true, storageKey)
-    tx.oncomplete = tx.onabort = tx.onerror = () => resolve()
+    tx.oncomplete = () => resolve()
+    tx.onabort = () => {
+      console.warn("[GPD] snapshot account write failed", tx.error)
+      resolve()
+    }
   })
-  void pruneLibrarySnapshots().catch(() => {})
+  void pruneLibrarySnapshots().catch((error) => {
+    console.warn("[GPD] library snapshot pruning failed", error)
+  })
 }
 
 /** Unreferenced snapshots have a grace period for other tabs' pending writes. */
@@ -171,6 +178,10 @@ export async function pruneLibrarySnapshots(): Promise<void> {
     const tx = db.transaction("snapshots", "readwrite")
     for (const id of expired)
       if (!referenced.has(id)) tx.objectStore("snapshots").delete(id)
-    tx.oncomplete = tx.onabort = tx.onerror = () => resolve()
+    tx.oncomplete = () => resolve()
+    tx.onabort = () => {
+      console.warn("[GPD] library snapshot delete failed", tx.error)
+      resolve()
+    }
   })
 }

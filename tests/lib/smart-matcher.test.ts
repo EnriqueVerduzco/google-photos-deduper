@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest"
 
-import { detectSmartBucket, smartMatches } from "../../lib/smart-matcher"
+import {
+  detectSmartBucket,
+  smartMatches,
+  splitCompleteLinkage
+} from "../../lib/smart-matcher"
+import { arc } from "../helpers/full-match-fixtures"
 
 function dot(a: Float32Array, b: Float32Array) {
   let score = 0
@@ -19,7 +24,10 @@ function legacy(rows: Float32Array[], threshold: number) {
     const root = find(i)
     groups.set(root, [...(groups.get(root) ?? []), i])
   })
-  return [...groups.values()].filter((group) => group.length >= 2)
+  return splitCompleteLinkage(
+    [...groups.values()],
+    (a, b) => dot(rows[a], rows[b]) >= threshold
+  )
 }
 function normalize(values: number[]) {
   const length = Math.hypot(...values)
@@ -52,7 +60,7 @@ describe("Smart numeric compatibility", () => {
           )
       }
   })
-  it("retains the exact component and member order of the legacy loop", () => {
+  it("splits the legacy components, keeping their member order", () => {
     const rows = Array.from({ length: 70 }, (_, i) =>
       normalize(
         Array.from({ length: 128 }, (_, k) => Math.sin((i % 13) * 7 + k))
@@ -76,4 +84,9 @@ describe("Smart numeric compatibility", () => {
         legacy(rows, threshold)
       )
   })
+})
+
+it("does not group A with C through B", () => {
+  // A~B and B~C at 0.99, but A and C are not similar.
+  expect(detectSmartBucket([0, 0.1, 0.2].map(arc), 0.99)).toEqual([[0, 1]])
 })

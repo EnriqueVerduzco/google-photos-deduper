@@ -61,9 +61,7 @@
   },
   "manifest": {
     "permissions": [
-      "activeTab",
       "tabs",
-      "scripting",
       "storage",
       "unlimitedStorage"
     ],
@@ -71,8 +69,7 @@
       "https://photos.google.com/*",
       "https://*.googleusercontent.com/*",
       "https://*.usercontent.google.com/*",
-      "https://*.googleapis.com/*",
-      "https://cdn.jsdelivr.net/*"
+      "https://storage.googleapis.com/*"
     ],
     "content_security_policy": {
       "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"

@@ -1,6 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Preconditions: on main, clean tree (submodule dirtiness ignored), tests pass
+BRANCH=$(git rev-parse --abbrev-ref HEAD)
+if [[ "$BRANCH" != "main" ]]; then
+  echo "Error: releases must be made from main (current branch: $BRANCH)"
+  exit 1
+fi
+
+if [[ -n "$(git status --porcelain --ignore-submodules=dirty)" ]]; then
+  echo "Error: working tree is not clean. Commit or stash changes first."
+  git status --short --ignore-submodules=dirty
+  exit 1
+fi
+
+echo "Running tests..."
+npm test
+
 # Get current version from package.json
 CURRENT=$(node -p "require('./package.json').version")
 
@@ -29,7 +45,7 @@ echo "  - git push origin main"
 echo "  - git push origin $TAG"
 echo -n "Proceed? [y/N] "
 read -r CONFIRM
-if [[ "${CONFIRM,,}" != "y" ]]; then
+if [[ ! "$CONFIRM" =~ ^[yY]$ ]]; then
   echo "Aborted."
   exit 0
 fi
@@ -37,9 +53,9 @@ fi
 # Update package.json version without creating a git commit/tag
 npm version "$VERSION" --no-git-tag-version
 
-# Commit the version bump
+# Commit only the version bump (ignores anything else that might be staged)
 git add package.json package-lock.json
-git commit -m "Release $TAG"
+git commit -m "Release $TAG" -- package.json package-lock.json
 
 # Tag and push
 git tag "$TAG"

@@ -7,6 +7,7 @@ import {
   fullDetectionWorkTotal,
   type FullMatchStats
 } from "../../lib/full-matcher"
+import { splitCompleteLinkage } from "../../lib/smart-matcher"
 import { directedFullReference } from "../helpers/directed-full-reference"
 import {
   arc,
@@ -20,8 +21,25 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+// The frozen reference predates the split that makes every pair match.
+async function splitReference(embeddings: Float32Array[], threshold: number) {
+  const norms = cosine.computeSquaredNorms(embeddings)
+  return splitCompleteLinkage(
+    await directedFullReference(embeddings, threshold),
+    (a, b) =>
+      cosine.thresholdedCosine(
+        embeddings[a],
+        embeddings[b],
+        embeddings[a].length,
+        threshold,
+        norms[a],
+        norms[b]
+      ) >= threshold
+  ).sort((a, b) => b.length - a.length)
+}
+
 async function equivalent(embeddings: Float32Array[], threshold: number) {
-  const expected = await directedFullReference(embeddings, threshold)
+  const expected = await splitReference(embeddings, threshold)
   const actual = await fullCommunityDetection(embeddings, threshold)
   expect(actual).toEqual(expected) // Includes both membership and ordering.
   return actual
@@ -64,10 +82,15 @@ describe("Full upper-triangle compatibility", () => {
 
   it("keeps overlapping neighborhoods distinct from transitive connected components", async () => {
     // A--B--C--D--E is connected, but Full greedily selects B's neighborhood.
+    // B's neighborhood {A,B,C} is split because A and C do not match.
     expect(await equivalent([0, 0.1, 0.2, 0.3, 0.4].map(arc), 0.99)).toEqual([
-      [0, 1, 2],
+      [0, 1],
       [3, 4]
     ])
+  })
+
+  it("does not group A with C through a shared neighbor", async () => {
+    expect(await equivalent([0, 0.1, 0.2].map(arc), 0.99)).toEqual([[0, 1]])
   })
 
   it("returns no groups for unrelated embeddings", async () => {
@@ -158,7 +181,7 @@ describe("Full upper-triangle compatibility", () => {
       )
       const stats = {} as FullMatchStats
       expect(await fullCommunityDetection(rows, 1, { stats })).toEqual(
-        await directedFullReference(rows, 1)
+        await splitReference(rows, 1)
       )
       expect(stats.boundaryEntries).toBeGreaterThan(0)
       expect(stats.scratchBytes).toBeGreaterThan(0)

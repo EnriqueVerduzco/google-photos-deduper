@@ -1,4 +1,5 @@
 import { computeSquaredNorms, thresholdedCosine } from "./cosine-threshold"
+import { splitCompleteLinkage } from "./smart-matcher"
 import { topK } from "./top-k"
 
 export interface FullMatchStats {
@@ -19,6 +20,7 @@ export function fullDetectionWorkTotal(n: number): number {
  * Exact Full-mode neighborhoods, followed by legacy largest-first extraction.
  * Row views share the caller's embeddings; only sparse relationships are stored.
  * This is deliberately not union-find: transitive paths need not form a group.
+ * Each extracted group is then split so that all of its members match.
  */
 export async function fullCommunityDetection(
   embeddings: Float32Array[],
@@ -138,6 +140,22 @@ export async function fullCommunityDetection(
     }
   }
 
+  // Every match per row, ascending. Kept apart because selection below replaces
+  // truncated rows and the final sort reorders them.
+  const matched = neighbors.slice()
+  const matches = (a: number, b: number) => {
+    const row = matched[a]
+    let low = 0
+    let high = row.length - 1
+    while (low <= high) {
+      const mid = (low + high) >> 1
+      if (row[mid] === b) return true
+      if (row[mid] < b) low = mid + 1
+      else high = mid - 1
+    }
+    return false
+  }
+
   let sortMaxSize = Math.min(50, n)
   let scratch: Float32Array | undefined
   for (let i = 0; i < n; i++) {
@@ -194,8 +212,11 @@ export async function fullCommunityDetection(
     completed++
     if (performance.now() - lastYield >= 32) await pause()
   }
+  // Neighborhood members are only guaranteed to match the seed.
   groups.sort((a, b) => b.length - a.length)
+  const linked = splitCompleteLinkage(groups, matches)
+  linked.sort((a, b) => b.length - a.length)
   signal?.throwIfAborted()
   onProgress?.(total, total)
-  return groups
+  return linked
 }

@@ -188,7 +188,8 @@ const DuplicateGroupRow = memo(function DuplicateGroupRow({
           {group.mediaKeys.length} {groupItemKind(group, mediaItems)}
         </Typography>
         <Chip
-          label={`${Math.round(group.similarity * 100)}% similar`}
+          // Floor to one decimal so the badge never overstates the match.
+          label={`${Math.floor(group.similarity * 1000) / 10}% similar`}
           size="small"
           variant="outlined"
           sx={sxChipSimilarity}

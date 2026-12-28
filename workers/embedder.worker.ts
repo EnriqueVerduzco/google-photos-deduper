@@ -98,26 +98,30 @@ self.addEventListener("message", async (event: MessageEvent) => {
   }
 
   if (type === "detect") {
-    const { flatEmbeddings, n, dim, threshold } = data as {
-      flatEmbeddings: Float32Array;
-      n: number;
-      dim: number;
-      threshold: number;
-      timestamps?: number[];
-    };
+    try {
+      const { flatEmbeddings, n, dim, threshold } = data as {
+        flatEmbeddings: Float32Array;
+        n: number;
+        dim: number;
+        threshold: number;
+        timestamps?: number[];
+      };
 
-    // Unpack flat buffer back into array of row views (zero-copy)
-    const embeddings: Float32Array[] = [];
-    for (let i = 0; i < n; i++) {
-      embeddings.push(flatEmbeddings.subarray(i * dim, (i + 1) * dim));
+      // Unpack flat buffer back into array of row views (zero-copy)
+      const embeddings: Float32Array[] = [];
+      for (let i = 0; i < n; i++) {
+        embeddings.push(flatEmbeddings.subarray(i * dim, (i + 1) * dim));
+      }
+
+      const groups = await fullCommunityDetection(embeddings, threshold, {
+        onProgress: (current, total) => {
+          self.postMessage({ type: "detectionProgress", current, total });
+        },
+      });
+      self.postMessage({ type: "detectionResults", groups });
+    } catch (error) {
+      self.postMessage({ type: "detectionError", message: String(error) });
     }
-
-    const groups = await fullCommunityDetection(embeddings, threshold, {
-      onProgress: (current, total) => {
-        self.postMessage({ type: "detectionProgress", current, total });
-      },
-    });
-    self.postMessage({ type: "detectionResults", groups });
   }
 
   if (type === "detectSmart") {

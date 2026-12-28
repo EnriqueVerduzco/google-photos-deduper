@@ -1,10 +1,9 @@
 /**
  * Tests for scripts/google-photos-commands.js
  *
- * The commands script runs in a MAIN world context — it registers a
- * window "message" listener on import and uses window.postMessage to
- * communicate results back to the bridge. Tests drive it by dispatching
- * MessageEvents and inspecting postMessage calls.
+ * The commands script runs in a MAIN world context. It receives a MessagePort
+ * from the bridge in a window "message" handshake; tests hand it a fake port,
+ * deliver commands to it and inspect what is posted back.
  *
  * @vitest-environment happy-dom
  */
@@ -45,30 +44,45 @@ beforeAll(async () => {
   // eslint-disable-next-line @typescript-eslint/ban-ts-comment
   // @ts-ignore
   await import("../../scripts/google-photos-commands.js")
+  window.dispatchEvent(
+    new MessageEvent("message", {
+      source: window,
+      data: { app: "GPD", action: "gptkConnect" },
+      ports: [port as unknown as MessagePort],
+    })
+  )
 })
+
+/** Stands in for the port the bridge transfers. */
+const port = {
+  sent: [] as any[],
+  onmessage: null as null | ((event: { data: unknown }) => void),
+  postMessage(message: unknown) {
+    this.sent.push(message)
+  },
+}
 
 // ============================================================
 // Helpers
 // ============================================================
 
-/** Dispatch a gptkCommand message the same way the bridge does. */
+const ACCOUNT = "a@example.com"
+
+/** Deliver a gptkCommand over the port, as the bridge does. */
 function sendCommand(command: string, requestId: string, args: unknown) {
-  window.dispatchEvent(
-    new MessageEvent("message", {
-      source: window,
-      data: { app: "GPD", action: "gptkCommand", command, requestId, args },
-    })
-  )
+  port.onmessage!({
+    data: {
+      app: "GPD", action: "gptkCommand", command, requestId,
+      // Every library command needs an account; pass accountEmail to override.
+      args: { accountEmail: ACCOUNT, ...(args as object) },
+    },
+  })
 }
 
-/** Collect window.postMessage calls during an async operation. */
+/** Collect the messages the script posts to the port from now on. */
 function collectMessages(): { messages: unknown[]; restore: () => void } {
-  const messages: unknown[] = []
-  const original = window.postMessage.bind(window)
-  const spy = vi.spyOn(window, "postMessage").mockImplementation((msg) => {
-    messages.push(msg)
-  })
-  return { messages, restore: () => spy.mockRestore() }
+  const messages: unknown[] = (port.sent = [])
+  return { messages, restore: () => { port.sent = [] } }
 }
 
 /**
@@ -103,6 +117,7 @@ async function flush(ms = 0) {
 
 beforeEach(() => {
   vi.useFakeTimers()
+  ;(window as any).WIZ_global_data = { oPEP7c: ACCOUNT }
   mockMoveItemsToTrash.mockReset()
   mockRestoreFromTrash.mockReset()
   mockMoveItemsToTrash.mockResolvedValue(undefined)
@@ -922,5 +937,105 @@ describe("getAllMediaItems — adaptive pacing", () => {
     sendCommand("getAllMediaItems", "throttled-pacing", {})
     await vi.runAllTimersAsync()
     expect(times).toEqual([0, 1000, 2000])
+  })
+})
+
+// ============================================================
+// Account guard (H3 / M6)
+// ============================================================
+
+describe.each([
+  ["trashItems", mockMoveItemsToTrash],
+  ["restoreItems", mockRestoreFromTrash],
+])("%s account guard", (command, apiCall) => {
+  const dedupKeys = Array.from({ length: 600 }, (_, i) => `dk-${i}`)
+  const outcome = (messages: unknown[]) =>
+    messages.find((m: any) => m.action === "gptkResult") as any
+
+  it.each([
+    ["a different signed-in account", "other@example.com", ACCOUNT],
+    ["no signed-in account", "", ACCOUNT],
+    ["no expected account", ACCOUNT, undefined],
+    ["neither account", "", ""],
+  ])("refuses with %s", async (_label, current, expected) => {
+    ;(window as any).WIZ_global_data = { oPEP7c: current }
+    const { messages } = collectMessages()
+    sendCommand(command, "guard", { dedupKeys, accountEmail: expected })
+    await flush()
+    expect(apiCall).not.toHaveBeenCalled()
+    expect(outcome(messages)).toMatchObject({ success: false })
+    expect(outcome(messages).error).toContain("account")
+  })
+
+  it("stops before the next chunk when the account switches", async () => {
+    apiCall.mockImplementationOnce(async () => {
+      ;(window as any).WIZ_global_data = { oPEP7c: "other@example.com" }
+    })
+    const { messages } = collectMessages()
+    sendCommand(command, "switch", { dedupKeys })
+    await flush()
+    expect(apiCall).toHaveBeenCalledTimes(1)
+    expect(outcome(messages)).toMatchObject({ success: false })
+  })
+})
+
+describe("H4: partial trash and restore reporting", () => {
+  const dedupKeys = Array.from({ length: 600 }, (_, i) => `dk-${i}`)
+  const mediaKeysToTrash = dedupKeys.map((k) => `m-${k}`)
+  const find = (messages: unknown[], action: string) =>
+    messages.filter((m: any) => m.action === action) as any[]
+
+  it("trash reports finished and in-flight keys", async () => {
+    mockMoveItemsToTrash
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("HTTP 504"))
+    const { messages } = collectMessages()
+    sendCommand("trashItems", "partial", { dedupKeys, mediaKeysToTrash })
+    await flush()
+    expect(find(messages, "gptkProgress")[0].completedKeys).toEqual(mediaKeysToTrash.slice(0, 250))
+    expect(find(messages, "gptkResult")[0].data).toEqual({
+      trashedKeys: mediaKeysToTrash.slice(0, 250),
+      unknownKeys: mediaKeysToTrash.slice(250, 500),
+    })
+    expect(mockMoveItemsToTrash).toHaveBeenCalledTimes(2)
+  })
+
+  it("restore reports finished keys", async () => {
+    mockRestoreFromTrash
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("HTTP 504"))
+    const { messages } = collectMessages()
+    sendCommand("restoreItems", "partial-restore", { dedupKeys })
+    await flush()
+    expect(find(messages, "gptkResult")[0].data).toEqual({ restoredKeys: dedupKeys.slice(0, 250) })
+  })
+
+  it("M3: a cancelled trash sends no further chunks", async () => {
+    mockMoveItemsToTrash.mockImplementationOnce(async () => {
+      sendCommand("cancel", "cancelled", {})
+      await Promise.resolve()
+    })
+    const { messages } = collectMessages()
+    sendCommand("trashItems", "cancelled", { dedupKeys, mediaKeysToTrash })
+    await flush()
+    expect(mockMoveItemsToTrash).toHaveBeenCalledTimes(1)
+    expect(find(messages, "gptkResult")[0]).toMatchObject({ success: false })
+  })
+})
+
+describe("getAllMediaItems account guard", () => {
+  it.each([
+    ["no expected account", ACCOUNT, undefined],
+    ["no signed-in account", "", ACCOUNT],
+  ])("refuses with %s", async (_label, current, expected) => {
+    ;(window as any).WIZ_global_data = { oPEP7c: current }
+    const api = vi.fn()
+    ;(window as any).gptkApi = { getItemsByTakenDate: api }
+    const { messages } = collectMessages()
+    sendCommand("getAllMediaItems", "unknown", { accountEmail: expected })
+    await flush()
+    expect(api).not.toHaveBeenCalled()
+    expect(messages.find((m: any) => m.action === "gptkResult")).toMatchObject({ success: false })
+    delete (window as any).gptkApi
   })
 })

@@ -1,9 +1,10 @@
 /**
  * Tests for contents/google-photos-bridge.ts
  *
- * The bridge is an ISOLATED world content script that relays MAIN world
- * window.postMessage traffic to the service worker. Tests drive it by
- * dispatching MessageEvents and inspecting chrome.runtime.sendMessage.
+ * The bridge is an ISOLATED world content script that relays MessagePort
+ * traffic from the MAIN world to the service worker. Tests complete the
+ * handshake with a synchronous fake channel and inspect
+ * chrome.runtime.sendMessage. Load orders are in bridge-handshake.test.ts.
  *
  * @vitest-environment happy-dom
  */
@@ -23,8 +24,23 @@ const mockChrome = {
 
 vi.stubGlobal("chrome", mockChrome)
 
+const port1 = {
+  onmessage: null as null | ((event: { data: unknown }) => void),
+  postMessage: vi.fn(),
+}
+
 beforeAll(async () => {
+  vi.stubGlobal("MessageChannel", class { port1 = port1; port2 = {} })
+  const post = vi.spyOn(window, "postMessage").mockImplementation(() => {})
   await import("../../contents/google-photos-bridge")
+  window.dispatchEvent(
+    new MessageEvent("message", {
+      source: window,
+      data: { app: APP_ID, action: "gptkReady" },
+    })
+  )
+  postFromPage({ app: APP_ID, action: "gptkConnected" })
+  post.mockRestore()
 })
 
 beforeEach(() => {
@@ -33,11 +49,9 @@ beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {})
 })
 
-/** Dispatch a message the way a MAIN world script does. */
+/** Deliver a message over the port, as the MAIN world script does. */
 function postFromPage(data: unknown) {
-  window.dispatchEvent(
-    new MessageEvent("message", { source: window, data })
-  )
+  port1.onmessage!({ data })
 }
 
 /** Messages the bridge actually handed to chrome.runtime.sendMessage. */
@@ -57,6 +71,21 @@ describe("bridge — message forwarding", () => {
     postFromPage({ app: APP_ID, action, command: "getAllMediaItems", requestId: "r1" })
     expect(forwarded()).toHaveLength(1)
     expect(forwarded()[0].action).toBe(action)
+  })
+
+  it("tells the service worker when the page unloads", () => {
+    window.dispatchEvent(new Event("pagehide"))
+    expect(forwarded()).toEqual([{ app: APP_ID, action: "gpPageGone" }])
+  })
+
+  it("ignores results posted on window", () => {
+    window.dispatchEvent(
+      new MessageEvent("message", {
+        source: window,
+        data: { app: APP_ID, action: "gptkResult", requestId: "forged" },
+      })
+    )
+    expect(mockSendMessage).not.toHaveBeenCalled()
   })
 
   it("ignores messages from other apps", () => {

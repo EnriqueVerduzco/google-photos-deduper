@@ -1,5 +1,27 @@
 const MODEL_URL =
-  "https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_large/float32/latest/mobilenet_v3_large.tflite"
+  "https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_large/float32/1/mobilenet_v3_large.tflite"
+/** Part of the embedding cache key: change it whenever MODEL_URL changes. */
+export const EMBEDDING_MODEL_ID = "mobilenet_v3_large-float32-1"
+/** Hex SHA-256 of the file at MODEL_URL: change it whenever MODEL_URL changes. */
+const EXPECTED_MODEL_SHA256: string =
+  "11af3c560dfeed7737cb4c03c23bf52a8403020784192d4dea0b74862a12828d"
+/** A download fails only after this long without receiving anything. */
+const MODEL_STALL_TIMEOUT_MS = 30_000
+const EMBED_BATCH_TIMEOUT_MS = 120_000
+
+export async function verifyModel(
+  buffer: ArrayBuffer,
+  expected: string = EXPECTED_MODEL_SHA256
+): Promise<void> {
+  if (!expected) return
+  const digest = await crypto.subtle.digest("SHA-256", buffer)
+  const actual = Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0")
+  ).join("")
+  if (actual !== expected.toLowerCase())
+    throw new Error(`Model checksum mismatch: got ${actual}`)
+}
+
 export interface EmbeddingInput {
   localIdx: number
   blob: Blob
@@ -16,6 +38,7 @@ interface Task {
   items: EmbeddingInput[]
   resolve: (rows: EmbeddingOutput[]) => void
   reject: (error: unknown) => void
+  timeout?: ReturnType<typeof setTimeout>
 }
 let model: Promise<ArrayBuffer> | undefined
 let warmPool: EmbeddingWorkerPool | undefined
@@ -24,24 +47,56 @@ export function disposeEmbeddingWorkers(): void {
   warmPool?.dispose()
 }
 
+async function downloadModel(): Promise<ArrayBuffer> {
+  const controller = new AbortController()
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  const restartStallTimer = () => {
+    clearTimeout(timeout)
+    timeout = setTimeout(
+      () => controller.abort(new Error("Model download timed out")),
+      MODEL_STALL_TIMEOUT_MS
+    )
+  }
+  try {
+    restartStallTimer()
+    const response = await fetch(MODEL_URL, { signal: controller.signal })
+    if (!response.ok)
+      throw new Error(`Failed to download model: HTTP ${response.status}`)
+    restartStallTimer()
+    if (!response.body) return await response.arrayBuffer()
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let length = 0
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      restartStallTimer()
+      chunks.push(value)
+      length += value.byteLength
+    }
+    const bytes = new Uint8Array(length)
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return bytes.buffer
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
 function loadModel(): Promise<ArrayBuffer> {
   if (model) return model
-  const controller = new AbortController()
-  const timeout = setTimeout(
-    () => controller.abort(new Error("Model download timed out")),
-    30_000
-  )
-  return (model = fetch(MODEL_URL, { signal: controller.signal })
-    .then((response) => {
-      if (!response.ok)
-        throw new Error(`Failed to download model: HTTP ${response.status}`)
-      return response.arrayBuffer()
+  return (model = downloadModel()
+    .then(async (buffer) => {
+      await verifyModel(buffer)
+      return buffer
     })
     .catch((error) => {
       model = undefined
       throw error
-    })
-    .finally(() => clearTimeout(timeout)))
+    }))
 }
 
 export class EmbeddingWorkerPool {
@@ -174,6 +229,7 @@ export class EmbeddingWorkerPool {
       slot.busy = true
       slot.worker.onmessage = (event) => {
         if (event.data.type !== "results") return
+        clearTimeout(task.timeout)
         this.active.delete(task)
         slot.busy = false
         task.resolve(event.data.results)
@@ -181,6 +237,15 @@ export class EmbeddingWorkerPool {
       }
       slot.worker.onerror = (event) =>
         this.dispose(new Error(event.message || "Embedding worker failed"))
+      task.timeout = setTimeout(
+        () =>
+          this.dispose(
+            new Error(
+              `Embedding a batch of ${task.items.length} images timed out`
+            )
+          ),
+        EMBED_BATCH_TIMEOUT_MS
+      )
       try {
         slot.worker.postMessage({ type: "embed", data: { items: task.items } })
       } catch (error) {
@@ -211,7 +276,10 @@ export class EmbeddingWorkerPool {
     this.initializing.clear()
     clearTimeout(this.idleTimer)
     this.slots.forEach((slot) => slot.worker.terminate())
-    for (const task of [...this.queue, ...this.active]) task.reject(error)
+    for (const task of [...this.queue, ...this.active]) {
+      clearTimeout(task.timeout)
+      task.reject(error)
+    }
     this.queue = []
     this.active.clear()
     if (warmPool === this) warmPool = undefined

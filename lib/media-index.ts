@@ -69,7 +69,9 @@ export function mergeMediaItems(
 const writes = new Map<string, Promise<void>>()
 function enqueue(key: string, operation: () => Promise<void>): Promise<void> {
   const next = (writes.get(key) ?? Promise.resolve()).then(operation)
-  const settled = next.catch(() => {})
+  const settled = next.catch((error) => {
+    console.warn("[GPD] media index write failed", error)
+  })
   writes.set(key, settled)
   void settled.then(() => {
     if (writes.get(key) === settled) writes.delete(key)

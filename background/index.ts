@@ -22,10 +22,130 @@ const pendingCommands: Record<
     resolve: (data: unknown) => void
     reject: (error: string) => void
     appTabId: number
+    gpTabId: number
+    command: string
     mediaPages?: Set<number>
     mediaTotal?: number
+    timer?: ReturnType<typeof setTimeout>
   }
 > = {}
+
+// ============================================================
+// Timeouts and persisted routing
+// ============================================================
+
+// Silence limits. Trash/restore is restarted by every progress message and is
+// longer than the app's own limit, so the app normally decides first.
+const COMMAND_TIMEOUT_MS: Record<string, number> = {
+  healthCheck: 15_000,
+  trashItems: 330_000,
+  restoreItems: 330_000,
+}
+
+// Chrome may stop the worker mid-command; this lets results still find the app.
+const ROUTING_KEY = "gpdRouting"
+
+function persistRouting(): void {
+  const pending = Object.fromEntries(
+    Object.entries(pendingCommands)
+      // Internal commands await a promise that cannot outlive the worker
+      .filter(([, p]) => p.appTabId)
+      .map(([id, p]) => [id, {
+        appTabId: p.appTabId,
+        gpTabId: p.gpTabId,
+        command: p.command,
+        mediaPages: p.mediaPages && [...p.mediaPages],
+        mediaTotal: p.mediaTotal,
+      }])
+  )
+  chrome.storage?.session
+    ?.set({ [ROUTING_KEY]: { tabMap, pending } })
+    .catch((error) => console.warn("[GPD] Could not save routing:", error))
+}
+
+async function restoreRouting(): Promise<void> {
+  try {
+    const stored = (await chrome.storage.session.get(ROUTING_KEY))[ROUTING_KEY]
+    Object.assign(tabMap, stored?.tabMap)
+    for (const [id, p] of Object.entries<any>(stored?.pending ?? {})) {
+      pendingCommands[id] = {
+        ...p,
+        mediaPages: p.mediaPages && new Set(p.mediaPages),
+        resolve: () => {},
+        reject: () => {},
+      }
+      armTimeout(id)
+    }
+  } catch (error) {
+    console.warn("[GPD] Could not restore routing:", error)
+  }
+}
+
+let routingRestored = !chrome.storage?.session
+const routingReady = routingRestored
+  ? Promise.resolve()
+  : restoreRouting().then(() => {
+      routingRestored = true
+    })
+
+/** Runs immediately once routing is loaded, otherwise in arrival order after. */
+function whenRouted(run: () => void): void {
+  if (routingRestored) run()
+  else void routingReady.then(run)
+}
+
+function removePending(requestId: string): void {
+  clearTimeout(pendingCommands[requestId]?.timer)
+  delete pendingCommands[requestId]
+  persistRouting()
+}
+
+function failPending(requestId: string, error: string): void {
+  const pending = pendingCommands[requestId]
+  if (!pending) return
+  removePending(requestId)
+  if (pending.appTabId) {
+    chrome.tabs
+      .sendMessage(pending.appTabId, {
+        app: APP_ID,
+        action: "gptkResult",
+        command: pending.command,
+        requestId,
+        success: false,
+        error,
+      } as GptkResultMessage)
+      .catch(() => {})
+  }
+  pending.reject(error)
+}
+
+function failPendingForGpTab(gpTabId: number, error: string): void {
+  for (const [requestId, pending] of Object.entries(pendingCommands)) {
+    if (pending.gpTabId === gpTabId) failPending(requestId, error)
+  }
+}
+
+function armTimeout(requestId: string): void {
+  const pending = pendingCommands[requestId]
+  const ms = pending && COMMAND_TIMEOUT_MS[pending.command]
+  if (!ms) return
+  clearTimeout(pending.timer)
+  pending.timer = setTimeout(() => {
+    cancelInPage(pending.gpTabId, requestId)
+    failPending(requestId, "Google Photos stopped responding.")
+  }, ms)
+}
+
+function cancelInPage(gpTabId: number, requestId: string): void {
+  chrome.tabs
+    .sendMessage(gpTabId, {
+      app: APP_ID,
+      action: "gptkCommand",
+      command: "cancel",
+      requestId,
+    } as GptkCommandMessage)
+    ?.catch(() => {})
+}
 
 // ============================================================
 // Find tabs
@@ -123,9 +243,10 @@ async function sendGptkCommand(
   }
 
   return new Promise((resolve, reject) => {
-    pendingCommands[requestId] = { resolve, reject, appTabId: 0 }
+    pendingCommands[requestId] = { resolve, reject, appTabId: 0, gpTabId, command }
+    armTimeout(requestId)
     chrome.tabs.sendMessage(gpTabId, message).catch(() => {
-      delete pendingCommands[requestId]
+      removePending(requestId)
       reject(
         "Unable to connect to Google Photos tab. Please reload the tab and try again."
       )
@@ -141,32 +262,44 @@ chrome.runtime.onMessage.addListener(
   (message: AppMessage, sender: chrome.runtime.MessageSender) => {
     if (message?.app !== APP_ID) return
 
-    switch (message.action) {
-      case "launchApp":
-        handleLaunchApp(sender)
-        break
-      case "healthCheck":
-        handleHealthCheck(sender)
-        break
-      case "gptkCommand":
-        handleGptkCommand(message as GptkCommandMessage, sender)
-        break
-      case "gptkResult":
-        handleGptkResult(message as GptkResultMessage, sender)
-        break
-      case "gptkResultChunk":
-        handleGptkResultChunk(message as GptkResultChunkMessage, sender)
-        break
-      case "gptkMediaPage":
-      case "gptkMediaComplete":
-        handleMediaStream(message)
-        break
-      case "gptkProgress":
-        handleGptkProgress(message as GptkProgressMessage, sender)
-        break
-    }
+    whenRouted(() => routeMessage(message, sender))
   }
 )
+
+function routeMessage(
+  message: AppMessage,
+  sender: chrome.runtime.MessageSender
+): void {
+  switch (message.action) {
+    case "launchApp":
+      handleLaunchApp(sender)
+      break
+    case "healthCheck":
+      handleHealthCheck(sender, message.requestId)
+      break
+    case "gptkCommand":
+      handleGptkCommand(message as GptkCommandMessage, sender)
+      break
+    case "gptkResult":
+      handleGptkResult(message as GptkResultMessage, sender)
+      break
+    case "gptkResultChunk":
+      handleGptkResultChunk(message as GptkResultChunkMessage, sender)
+      break
+    case "gptkMediaPage":
+    case "gptkMediaComplete":
+      handleMediaStream(message)
+      break
+    case "gptkProgress":
+      handleGptkProgress(message as GptkProgressMessage, sender)
+      break
+    case "gpPageGone":
+      if (sender.tab?.id) {
+        failPendingForGpTab(sender.tab.id, "The Google Photos tab was reloaded or navigated away.")
+      }
+      break
+  }
+}
 
 // ============================================================
 // Handlers
@@ -181,12 +314,15 @@ async function handleLaunchApp(
   if (sender.tab?.id && appTab.id) {
     tabMap[sender.tab.id] = appTab.id
     tabMap[appTab.id] = sender.tab.id
+    persistRouting()
   }
 }
 
 async function handleHealthCheck(
-  sender: chrome.runtime.MessageSender
+  sender: chrome.runtime.MessageSender,
+  appRequestId?: string
 ): Promise<void> {
+  const echo = appRequestId ? { requestId: appRequestId } : {}
   const senderTabId = await getSenderTabId(sender)
 
   const gpTabs = await queryGooglePhotosTabs()
@@ -196,6 +332,7 @@ async function handleHealthCheck(
       chrome.tabs.sendMessage(senderTabId, {
         app: APP_ID,
         action: "healthCheck.result",
+        ...echo,
         success: false,
         hasGptk: false,
         // With no tab at all the app skips its retries and shows the error
@@ -210,6 +347,7 @@ async function handleHealthCheck(
   if (senderTabId && gpTab.id) {
     tabMap[senderTabId] = gpTab.id
     tabMap[gpTab.id] = senderTabId
+    persistRouting()
   }
 
   try {
@@ -219,6 +357,7 @@ async function handleHealthCheck(
       chrome.tabs.sendMessage(senderTabId, {
         app: APP_ID,
         action: "healthCheck.result",
+        ...echo,
         success: true,
         hasGptk: r.hasGptk,
         accountEmail: r.accountEmail,
@@ -229,6 +368,7 @@ async function handleHealthCheck(
       chrome.tabs.sendMessage(senderTabId, {
         app: APP_ID,
         action: "healthCheck.result",
+        ...echo,
         success: false,
         hasGptk: false,
       })
@@ -263,12 +403,22 @@ async function handleGptkCommand(
     tabMap[gpTabId] = senderTabId
   }
 
+  if (message.command === "cancel") {
+    removePending(message.requestId)
+    chrome.tabs.sendMessage(gpTabId, message).catch(() => {})
+    return
+  }
+
   // Store the sender so we can relay results back
   pendingCommands[message.requestId] = {
     resolve: () => {},
     reject: () => {},
     appTabId: senderTabId,
+    gpTabId,
+    command: message.command,
   }
+  armTimeout(message.requestId)
+  persistRouting()
 
   // Forward the command to the GP tab (bridge will relay to MAIN world)
   chrome.tabs.sendMessage(gpTabId, message).catch(() => {
@@ -281,7 +431,7 @@ async function handleGptkCommand(
       error:
         "Unable to connect to Google Photos tab. Please reload the tab and try again.",
     } as GptkResultMessage)
-    delete pendingCommands[message.requestId]
+    removePending(message.requestId)
   })
 }
 
@@ -308,7 +458,7 @@ function handleGptkResult(
     pending.reject(message.error || "Unknown error")
   }
 
-  delete pendingCommands[message.requestId]
+  removePending(message.requestId)
 }
 
 /**
@@ -335,7 +485,7 @@ function handleGptkResultChunk(
 
   if (message.chunkIndex >= message.totalChunks - 1) {
     pending.resolve(undefined)
-    delete pendingCommands[message.requestId]
+    removePending(message.requestId)
   }
 }
 
@@ -358,8 +508,8 @@ function handleMediaStream(message: GptkMediaPageMessage | GptkMediaCompleteMess
   if (pending.mediaTotal !== undefined && pending.mediaPages.size === pending.mediaTotal &&
       [...pending.mediaPages].every((index) => index >= 0 && index < pending.mediaTotal!)) {
     pending.resolve(undefined)
-    delete pendingCommands[message.requestId]
-  }
+    removePending(message.requestId)
+  } else persistRouting()
 }
 
 function handleGptkProgress(
@@ -368,6 +518,8 @@ function handleGptkProgress(
 ): void {
   const pending = pendingCommands[message.requestId]
   if (!pending?.appTabId) return
+
+  armTimeout(message.requestId)
 
   // Relay progress to the app tab. Progress is advisory — a dropped update
   // must not produce an unhandled rejection.
@@ -379,6 +531,13 @@ function handleGptkProgress(
 // ============================================================
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  whenRouted(() => handleTabRemoved(tabId))
+})
+
+function handleTabRemoved(tabId: number): void {
+  // Sent before the "tab closed" notice so the app settles each request first
+  failPendingForGpTab(tabId, "The Google Photos tab was closed.")
+
   const mappedTabId = tabMap[tabId]
   if (mappedTabId) {
     delete tabMap[mappedTabId]
@@ -400,10 +559,11 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   // Clean up any pending commands from this tab
   for (const [reqId, cmd] of Object.entries(pendingCommands)) {
     if (cmd.appTabId === tabId) {
-      delete pendingCommands[reqId]
+      removePending(reqId)
     }
   }
-})
+  persistRouting()
+}
 
 // Open the app tab when the extension icon is clicked
 chrome.action.onClicked.addListener(() => {

@@ -15,6 +15,7 @@ export type { FetchThumbnailsResult } from "./thumbnail-downloads";
 import { topK } from "./top-k";
 import { fullDetectionWorkTotal } from "./full-matcher";
 import { runSmartWorkerPool } from "./smart-worker-pool";
+import { detectSmartBucket } from "./smart-matcher";
 
 export { topK } from "./top-k";
 
@@ -67,6 +68,51 @@ export function dedupeByDedupKey(items: GpdMediaItem[]): GpdMediaItem[] {
   return uniqueItems;
 }
 
+/** Lowest score between row `i` of a group and the members after it. */
+function rowMinimum(
+  group: number[],
+  rows: Float32Array[],
+  i: number,
+  round: (score: number) => number,
+): number {
+  const a = rows[group[i]];
+  let min = Infinity;
+  for (let j = i + 1; j < group.length; j++) {
+    const b = rows[group[j]];
+    let dot = 0;
+    for (let k = 0; k < a.length; k++) dot += a[k] * b[k];
+    min = Math.min(min, round(dot));
+  }
+  return min;
+}
+
+/**
+ * Real minimum pairwise similarity per group, rounded as the mode's matcher
+ * rounds it. Yields between rows so large groups do not freeze the UI.
+ */
+async function minimumSimilarities(
+  groups: number[][],
+  rows: Float32Array[],
+  round: (score: number) => number,
+  signal?: AbortSignal,
+): Promise<number[]> {
+  const result: number[] = [];
+  let lastYield = performance.now();
+  for (const group of groups) {
+    let min = Infinity;
+    for (let i = 0; i < group.length - 1; i++) {
+      min = Math.min(min, rowMinimum(group, rows, i, round));
+      if (performance.now() - lastYield >= 32) {
+        await new Promise<void>((r) => setTimeout(r, 0));
+        signal?.throwIfAborted();
+        lastYield = performance.now();
+      }
+    }
+    result.push(min);
+  }
+  return result;
+}
+
 export interface DetectionProgress {
   phase:
     | "downloading_thumbnails"
@@ -98,16 +144,14 @@ export async function fullDetectDuplicates(
   onProgress?: ProgressCallback,
   signal?: AbortSignal,
   logger?: ScanLogger,
-): Promise<{ groups: DuplicateGroup[]; timing: ScanTiming }> {
+): Promise<{ groups: DuplicateGroup[]; timing: ScanTiming; skipped: number }> {
   const scanStart = performance.now();
 
-  const dedupedItems = dedupeByDedupKey(mediaItems);
-
-  // Filter to items with thumbnails (photos only, skip videos)
   // Include items with thumbnails. Video posters work too — two copies of the
   // same clip have identical poster frames, which produce near-identical
-  // embeddings.
-  const candidates = dedupedItems.filter((item) => item.thumb);
+  // embeddings. Filter before deduping so a thumbless twin cannot displace the
+  // usable copy.
+  const candidates = dedupeByDedupKey(mediaItems.filter((item) => item.thumb));
   console.log(
     `[GPD] detectDuplicates: ${mediaItems.length} items → ${candidates.length} candidates`,
   );
@@ -123,19 +167,20 @@ export async function fullDetectDuplicates(
     ...extra,
   });
 
-  if (candidates.length < 2) return { groups: [], timing: emptyTiming() };
+  if (candidates.length < 2) return { groups: [], timing: emptyTiming(), skipped: 0 };
 
   const stabilityTracker = new StabilityTracker((estimate) => logger?.recordStableEstimate(estimate));
   const trackedProgress: ProgressCallback = (progress) => {
     onProgress?.(progress);
     stabilityTracker.update(progress.phase, progress.current, progress.total);
   };
-  const { embeddings, validIndices, cacheHits, fetchThumbnailsMs, computeEmbeddingsMs } =
+  const { embeddings, validIndices, cacheHits, fetchThumbnailsMs, computeEmbeddingsMs, skipped } =
     await prepareEmbeddings(candidates, trackedProgress, signal, logger);
 
   if (embeddings.length < 2) {
     return {
       groups: [],
+      skipped,
       timing: emptyTiming({ cacheHits, fetchThumbnailsMs, computeEmbeddingsMs }),
     };
   }
@@ -171,6 +216,9 @@ export async function fullDetectDuplicates(
   console.log(`[GPD] scan complete: ${totalMs}ms total`);
   await logger?.phaseComplete("communityDetectionMs", communityDetectionMs);
 
+  // Full mode decides matches on Float32-rounded scores.
+  const similarities = await minimumSimilarities(indexGroups, embeddings, Math.fround, signal);
+
   // Map indices back to media items and build DuplicateGroup objects
   const groups: DuplicateGroup[] = indexGroups.map((indices, i) => {
     // Sort items by upload date ascending so the oldest is first
@@ -182,7 +230,7 @@ export async function fullDetectDuplicates(
       id: `group-${i}`,
       mediaKeys,
       originalMediaKey: selectDefaultKeep(items),
-      similarity: threshold, // Approximate; all items are at least this similar
+      similarity: similarities[i],
     };
   });
 
@@ -196,11 +244,11 @@ export async function fullDetectDuplicates(
     totalMs,
   };
 
-  return { groups, timing };
+  return { groups, timing, skipped };
 }
 
 // ============================================================
-// Smart scan: group by timestamp, embed subset, pairwise union-find
+// Smart scan: group by timestamp, embed subset, pairwise matching
 // ============================================================
 
 /**
@@ -284,7 +332,7 @@ export function splitOversizedBuckets(
 
 /**
  * Given a single timestamp-bucket group, compute duplicate groups using
- * pairwise cosine similarity + union-find.
+ * pairwise cosine similarity; every pair in a group matches.
  *
  * Exported for unit testing. The worker contains an equivalent inline copy.
  */
@@ -301,33 +349,10 @@ export function withinGroupDuplicates(
     );
   if (withEmb.length < 2) return [];
 
-  // Union-Find
-  const parent = withEmb.map((_, i) => i);
-  const find = (x: number): number =>
-    parent[x] === x ? x : (parent[x] = find(parent[x]));
-  const union = (a: number, b: number) => {
-    parent[find(a)] = find(b);
-  };
+  const rows = withEmb.map((x) => x.emb);
 
-  const dim = withEmb[0].emb.length;
-  for (let i = 0; i < withEmb.length; i++) {
-    for (let j = i + 1; j < withEmb.length; j++) {
-      let dot = 0;
-      for (let k = 0; k < dim; k++) dot += withEmb[i].emb[k] * withEmb[j].emb[k];
-      if (dot >= threshold) union(i, j);
-    }
-  }
-
-  const components = new Map<number, GpdMediaItem[]>();
-  for (let i = 0; i < withEmb.length; i++) {
-    const root = find(i);
-    if (!components.has(root)) components.set(root, []);
-    components.get(root)!.push(withEmb[i].item);
-  }
-
-  return [...components.values()]
-    .filter((g) => g.length >= 2)
-    .map((items, i) => {
+  return detectSmartBucket(rows, threshold).map((indices, i) => {
+      const items = indices.map((index) => withEmb[index].item);
       const sorted = [...items].sort(
         (a, b) => (a.creationTimestamp ?? 0) - (b.creationTimestamp ?? 0),
       );
@@ -335,7 +360,9 @@ export function withinGroupDuplicates(
         id: `group-${groupIdOffset + i}`,
         mediaKeys: sorted.map((x) => x.mediaKey),
         originalMediaKey: selectDefaultKeep(items),
-        similarity: threshold,
+        similarity: Math.min(
+          ...indices.slice(0, -1).map((_, row) => rowMinimum(indices, rows, row, (score) => score)),
+        ),
       };
     });
 }
@@ -347,15 +374,13 @@ export async function smartDetectDuplicates(
   onProgress?: ProgressCallback,
   signal?: AbortSignal,
   logger?: ScanLogger,
-): Promise<{ groups: DuplicateGroup[]; bucketsSplit: number }> {
+): Promise<{ groups: DuplicateGroup[]; bucketsSplit: number; skipped: number }> {
   const scanStart = performance.now();
-
-  const dedupedItems = dedupeByDedupKey(mediaItems);
 
   // Include items with thumbnails. Video posters work too — two copies of the
   // same clip have identical poster frames, which produce near-identical
-  // embeddings.
-  const candidates = dedupedItems.filter((item) => item.thumb);
+  // embeddings. Filter before deduping (see fullDetectDuplicates).
+  const candidates = dedupeByDedupKey(mediaItems.filter((item) => item.thumb));
 
   // Step 1: Bucket by timestamp — no I/O, instant
   const rawBuckets = groupByTimestamp(candidates, windowMs);
@@ -367,7 +392,7 @@ export async function smartDetectDuplicates(
   console.log(
     `[GPD] smartDetectDuplicates: ${mediaItems.length} items → ${candidates.length} candidates → ${buckets.length} timestamp buckets (largest ${largest}${bucketsSplit > 0 ? `, ${bucketsSplit} split at cap ${MAX_BUCKET_SIZE}` : ""})`,
   );
-  if (buckets.length === 0) return { groups: [], bucketsSplit };
+  if (buckets.length === 0) return { groups: [], bucketsSplit, skipped: 0 };
 
   // Flatten to deduplicated subset
   const seen = new Set<string>();
@@ -384,9 +409,9 @@ export async function smartDetectDuplicates(
     onProgress?.(progress);
     stabilityTracker.update(progress.phase, progress.current, progress.total);
   };
-  const { embeddings, validIndices } = await prepareEmbeddings(subset, trackedProgress, signal, logger);
+  const { embeddings, validIndices, skipped } = await prepareEmbeddings(subset, trackedProgress, signal, logger);
 
-  if (embeddings.length < 2) return { groups: [], bucketsSplit };
+  if (embeddings.length < 2) return { groups: [], bucketsSplit, skipped };
 
   // Build bucket index arrays (indices into embeddings[])
   const mediaKeyToEmbIdx = new Map<string, number>();
@@ -401,7 +426,7 @@ export async function smartDetectDuplicates(
     )
     .filter((b) => b.length >= 2);
 
-  if (workerBuckets.length === 0) return { groups: [], bucketsSplit };
+  if (workerBuckets.length === 0) return { groups: [], bucketsSplit, skipped };
 
   // Offload pairwise comparison to worker
   trackedProgress({ phase: "detecting_duplicates", current: 0, total: 0 });
@@ -425,6 +450,8 @@ export async function smartDetectDuplicates(
   console.log(`[GPD] scan complete: ${totalMs}ms total`);
   await logger?.phaseComplete("communityDetectionMs", communityDetectionMs);
 
+  const similarities = await minimumSimilarities(indexGroups, embeddings, (score) => score, signal);
+
   // Map indices back to GpdMediaItems
   const groups: DuplicateGroup[] = indexGroups.map((indices, i) => {
     const items = indices
@@ -434,13 +461,14 @@ export async function smartDetectDuplicates(
       id: `group-${i}`,
       mediaKeys: items.map((x) => x.mediaKey),
       originalMediaKey: selectDefaultKeep(items),
-      similarity: threshold,
+      similarity: similarities[i],
     };
   });
 
   return {
     groups: groups.sort((a, b) => b.mediaKeys.length - a.mediaKeys.length),
     bucketsSplit,
+    skipped,
   };
 }
 
@@ -498,13 +526,18 @@ export async function runCommunityDetectionInWorker(
         signal?.removeEventListener("abort", onAbort);
         worker.terminate();
         resolve(e.data.groups as number[][]);
+      } else if (e.data.type === "detectionError") {
+        fail(e.data.message);
       }
     };
-    worker.onerror = (e) => {
+    const fail = (message?: string) => {
       signal?.removeEventListener("abort", onAbort);
       worker.terminate();
-      reject(new Error(e.message ?? "Worker error during community detection"));
+      reject(new Error(message ?? "Worker error during community detection"));
     };
+    worker.onerror = (e) => fail(e.message);
+    worker.onmessageerror = () =>
+      fail("Could not read the community detection worker's response");
 
     worker.postMessage(
       {

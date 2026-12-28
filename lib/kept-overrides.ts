@@ -6,9 +6,43 @@
 // empty set. That distinction matters: an absent override means "use the
 // default keep", while an empty one means "keep nothing".
 
-import type { DuplicateGroup } from "./types";
+import { selectDefaultKeep } from "./duplicate-detector";
+import type { DuplicateGroup, GpdMediaItem } from "./types";
 
 export type KeptOverrides = Record<string, Set<string>>;
+
+/**
+ * What a group keeps when the user has made no choice: every favorite, or the
+ * single best item when there are none.
+ */
+export function defaultKeptSet(
+  group: DuplicateGroup,
+  mediaItems: Record<string, GpdMediaItem> | null,
+): Set<string> {
+  const items = mediaItems
+    ? group.mediaKeys.map((key) => mediaItems[key]).filter(Boolean)
+    : [];
+  const favorites = items.filter((item) => item.isFavorite === true);
+  if (favorites.length > 0) return new Set(favorites.map((f) => f.mediaKey));
+  return new Set([
+    items.length > 0 ? selectDefaultKeep(items) : group.originalMediaKey,
+  ]);
+}
+
+/**
+ * The override if it applies to this group, else the fallback. A non-empty
+ * override naming none of the group's items would otherwise keep nothing.
+ */
+export function resolveKeptSet(
+  override: Set<string> | undefined,
+  group: DuplicateGroup,
+  fallback: Set<string>,
+): Set<string> {
+  if (!override) return fallback;
+  if (override.size === 0 || group.mediaKeys.some((k) => override.has(k)))
+    return override;
+  return fallback;
+}
 
 /**
  * True when this group is set to keep nothing, i.e. every item in it will be

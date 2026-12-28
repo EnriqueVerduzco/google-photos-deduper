@@ -40,6 +40,10 @@ export type AppState =
       // > 0 means some duplicates spanning a split may not have been found.
       // Optional: results persisted before this existed won't carry it.
       bucketsSplit?: number
+      // Photos not compared because their thumbnail or embedding failed
+      skipped?: number
+      // Ties persisted selections to these results
+      resultsId?: string
       accountEmail?: string
     }
   | {
@@ -50,6 +54,8 @@ export type AppState =
       totalToTrash: number
       trashedSoFar: number
       bucketsSplit?: number
+      skipped?: number
+      resultsId?: string
       accountEmail?: string
     }
 
@@ -63,6 +69,8 @@ export type AppAction =
       mediaItems: Record<string, GpdMediaItem>
       groups: DuplicateGroup[]
       bucketsSplit?: number
+      skipped?: number
+      resultsId?: string
     }
   | { type: "SCAN_ERROR"; error: string }
   | { type: "SCAN_CANCELLED" }
@@ -82,6 +90,8 @@ export type AppAction =
       groups: DuplicateGroup[]
       totalItems: number
       bucketsSplit?: number
+      skipped?: number
+      resultsId?: string
       accountEmail?: string
     }
   | {
@@ -89,6 +99,9 @@ export type AppAction =
       mediaItems: Record<string, GpdMediaItem>
       groups: DuplicateGroup[]
       totalItems: number
+      skipped?: number
+      resultsId?: string
+      accountEmail?: string
     }
   | { type: "GP_TAB_CLOSED" }
   | { type: "RESET" }
@@ -100,6 +113,8 @@ export type AppAction =
 export function appReducer(state: AppState, action: AppAction): AppState {
   switch (action.type) {
     case "HEALTH_CHECK_RESULT":
+      // A connection check must not interrupt a running scan or trash
+      if (state.status === "scanning" || state.status === "trashing") return state
       if (action.payload.success) {
         // Don't downgrade from results — just confirm GP is still available
         if (state.status === "results") {
@@ -107,11 +122,16 @@ export function appReducer(state: AppState, action: AppAction): AppState {
           if (!areScanResultsValid({ accountEmail: state.accountEmail }, { accountEmail: action.payload.accountEmail })) {
             return { status: "connected", hasGptk: action.payload.hasGptk, accountEmail: action.payload.accountEmail }
           }
-          const email = action.payload.accountEmail ?? state.accountEmail
-          if (email === state.accountEmail) return state
-          return { ...state, accountEmail: email }
+          // A health check never changes which account results belong to:
+          // unbound results must not be adopted by whoever is signed in now.
+          return state
         }
-        return { status: "connected", hasGptk: action.payload.hasGptk, accountEmail: action.payload.accountEmail }
+        // An empty email means "unknown" and must not erase a known one.
+        return {
+          status: "connected",
+          hasGptk: action.payload.hasGptk,
+          accountEmail: action.payload.accountEmail || (state.status === "connected" ? state.accountEmail : undefined),
+        }
       }
       // Don't disconnect if already showing results — user can still view them
       // and GP tab will be required again only when they start a new scan/trash
@@ -178,6 +198,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         groups: action.groups,
         totalItems: Object.keys(action.mediaItems).length,
         bucketsSplit: action.bucketsSplit ?? 0,
+        skipped: action.skipped ?? 0,
+        resultsId: action.resultsId,
         accountEmail: "accountEmail" in state ? state.accountEmail : undefined,
       }
 
@@ -197,6 +219,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         totalToTrash: action.totalToTrash,
         trashedSoFar: 0,
         bucketsSplit: "bucketsSplit" in state ? state.bucketsSplit : 0,
+        skipped: "skipped" in state ? state.skipped : 0,
+        resultsId: "resultsId" in state ? state.resultsId : undefined,
         accountEmail: "accountEmail" in state ? state.accountEmail : undefined,
       }
 
@@ -225,6 +249,8 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         groups: newGroups,
         totalItems: state.totalItems,
         bucketsSplit: state.bucketsSplit,
+        skipped: state.skipped,
+        resultsId: state.resultsId,
         accountEmail: state.accountEmail,
       }
     }
@@ -239,17 +265,23 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         groups: action.groups,
         totalItems: action.totalItems,
         bucketsSplit: action.bucketsSplit ?? 0,
+        skipped: action.skipped ?? 0,
+        resultsId: action.resultsId,
         accountEmail: action.accountEmail,
       }
 
     case "RESTORE_SNAPSHOT":
+      // Never jump back to old results over a scan, trash or lost connection
+      if (state.status !== "results" && state.status !== "connected") return state
       return {
         status: "results",
         mediaItems: action.mediaItems,
         groups: action.groups,
         totalItems: action.totalItems,
         bucketsSplit: "bucketsSplit" in state ? state.bucketsSplit : 0,
-        accountEmail: "accountEmail" in state ? state.accountEmail : undefined,
+        skipped: action.skipped ?? ("skipped" in state ? state.skipped : 0),
+        resultsId: action.resultsId ?? ("resultsId" in state ? state.resultsId : undefined),
+        accountEmail: action.accountEmail ?? ("accountEmail" in state ? state.accountEmail : undefined),
       }
 
     case "GP_TAB_CLOSED":

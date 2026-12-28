@@ -2,17 +2,25 @@
 // This script runs in the page's JS context (injected via <script> tag)
 // and has access to GPTK globals: window.gptkApi, window.gptkCore, window.gptkApiUtils.
 //
-// Communication with the extension happens via window.postMessage.
-// The bridge content script (google-photos-bridge.ts) relays these to chrome.runtime.
+// Commands and results travel over a private MessagePort handed over by the
+// bridge content script (google-photos-bridge.ts), which relays to chrome.runtime.
+// Wrapped in a function so page scripts cannot reach the port or the commands.
 
+;(() => {
 const GPD_APP_ID = "GPD"
 
 // Number of items per API request for batch operations (trash, restore).
 // Matches GPTK's default operationSize. Large single requests cause HTTP 504.
 const BATCH_SIZE = 250
 
+let bridgePort = null
+
+function send(message) {
+  bridgePort.postMessage(message)
+}
+
 function postResult(command, requestId, data) {
-  window.postMessage({
+  send({
     app: GPD_APP_ID,
     action: "gptkResult",
     command,
@@ -22,16 +30,24 @@ function postResult(command, requestId, data) {
   })
 }
 
-function postError(command, requestId, error, mediaFetchMetrics) {
-  window.postMessage({
+function postError(command, requestId, error, mediaFetchMetrics, data) {
+  send({
     app: GPD_APP_ID,
     action: "gptkResult",
     command,
     requestId,
     success: false,
     error: String(error),
-    ...(mediaFetchMetrics ? { mediaFetchMetrics } : {})
+    ...(mediaFetchMetrics ? { mediaFetchMetrics } : {}),
+    ...(data ? { data } : {})
   })
+}
+
+// Trash/restore requests the app gave up on: no further chunks are sent.
+const cancelledRequests = new Set()
+
+function assertNotCancelled(requestId) {
+  if (cancelledRequests.has(requestId)) throw new Error("Operation cancelled")
 }
 
 // Number of media items per result chunk.
@@ -52,7 +68,7 @@ const MIN_LIBRARY_PAGE_DELAY_MS = 250
 function postResultChunked(command, requestId, items) {
   const totalChunks = Math.max(1, Math.ceil(items.length / RESULT_CHUNK_SIZE))
   for (let i = 0; i < totalChunks; i++) {
-    window.postMessage({
+    send({
       app: GPD_APP_ID,
       action: "gptkResultChunk",
       command,
@@ -69,7 +85,7 @@ function postResultChunked(command, requestId, items) {
 
 // command is optional; when provided, the app can route progress to the right handler.
 function postProgress(requestId, itemsProcessed, message, command, position) {
-  window.postMessage({
+  send({
     app: GPD_APP_ID,
     action: "gptkProgress",
     requestId,
@@ -86,6 +102,22 @@ function chunkArray(arr, size) {
     chunks.push(arr.slice(i, i + size))
   }
   return chunks
+}
+
+const getAccount = () => (window.WIZ_global_data?.oPEP7c || "").trim().toLowerCase()
+
+// Refuses unless both the expected and the signed-in account are known and equal.
+function accountGuard(args) {
+  const expected = args?.accountEmail?.trim().toLowerCase()
+  return () => {
+    const current = getAccount()
+    if (!expected || !current) {
+      throw new Error("The Google Photos account is unknown. Reload the Google Photos tab and reconnect.")
+    }
+    if (current !== expected) {
+      throw new Error("The Google Photos account changed. Switch back or reconnect before continuing.")
+    }
+  }
 }
 
 // ============================================================
@@ -105,13 +137,7 @@ async function getAllMediaItems(requestId, args) {
   }
 
   const streaming = args?.streamResults === true
-  const expectedAccount = args?.accountEmail?.trim().toLowerCase()
-  const getAccount = () => (window.WIZ_global_data?.oPEP7c || "").trim().toLowerCase()
-  const assertAccount = () => {
-    if (expectedAccount && getAccount() !== expectedAccount) {
-      throw new Error("The Google Photos account changed. Reconnect before scanning.")
-    }
-  }
+  const assertAccount = accountGuard(args)
   const startedAt = performance.now()
   let pageDelayMs = 500
   let healthyPages = 0
@@ -234,7 +260,7 @@ async function getAllMediaItems(requestId, args) {
       if (streaming) {
         // Bound message size, including when an API page itself is very large.
         for (let i = 0; i < pageItems.length; i += RESULT_CHUNK_SIZE) {
-          window.postMessage({
+          send({
             app: GPD_APP_ID, action: "gptkMediaPage", command: "getAllMediaItems",
             requestId, chunkIndex: chunkIndex++, data: pageItems.slice(i, i + RESULT_CHUNK_SIZE)
           })
@@ -260,7 +286,7 @@ async function getAllMediaItems(requestId, args) {
 
     metrics.elapsedMs = performance.now() - startedAt
     if (streaming) {
-      window.postMessage({
+      send({
         app: GPD_APP_ID, action: "gptkMediaComplete", command: "getAllMediaItems",
         requestId, totalChunks: chunkIndex, accountEmail: getAccount() || undefined,
         sentAt: Date.now(), metrics
@@ -293,9 +319,14 @@ async function trashItems(requestId, args) {
     return
   }
 
+  const mediaKeysToTrash = args?.mediaKeysToTrash || []
+  let trashed = 0
+  let inFlight = 0 // size of the chunk whose outcome is not known
+
   try {
+    const assertAccount = accountGuard(args)
+    assertAccount()
     const dedupKeys = args.dedupKeys
-    const mediaKeysToTrash = args.mediaKeysToTrash || []
     const total = dedupKeys.length
     const chunks = chunkArray(dedupKeys, BATCH_SIZE)
     console.log(
@@ -303,10 +334,13 @@ async function trashItems(requestId, args) {
     )
 
     // Chunk to avoid HTTP 504 Gateway Timeout on large batches (fixes #107).
-    let trashed = 0
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i]
+      assertNotCancelled(requestId)
+      assertAccount()
+      inFlight = chunk.length
       await api.moveItemsToTrash(chunk)
+      inFlight = 0
       trashed += chunk.length
       console.log(
         `[GPD] trash chunk ${i + 1}/${chunks.length}: ${trashed}/${total} done`
@@ -315,7 +349,8 @@ async function trashItems(requestId, args) {
         requestId,
         trashed,
         `Moved ${trashed} of ${total} items to trash`,
-        "trashItems"
+        "trashItems",
+        { completedKeys: mediaKeysToTrash.slice(0, trashed) }
       )
     }
 
@@ -326,7 +361,10 @@ async function trashItems(requestId, args) {
     })
   } catch (error) {
     console.error("[GPD] trash error:", error)
-    postError("trashItems", requestId, error)
+    postError("trashItems", requestId, error, undefined, {
+      trashedKeys: mediaKeysToTrash.slice(0, trashed),
+      unknownKeys: mediaKeysToTrash.slice(trashed, trashed + inFlight)
+    })
   }
 }
 
@@ -348,7 +386,11 @@ async function restoreItems(requestId, args) {
     return
   }
 
+  let restored = 0
+
   try {
+    const assertAccount = accountGuard(args)
+    assertAccount()
     const dedupKeys = args.dedupKeys
     const total = dedupKeys.length
     const chunks = chunkArray(dedupKeys, BATCH_SIZE)
@@ -357,9 +399,10 @@ async function restoreItems(requestId, args) {
     )
 
     // Chunk to avoid HTTP 504 Gateway Timeout on large batches.
-    let restored = 0
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i]
+      assertNotCancelled(requestId)
+      assertAccount()
       await api.restoreFromTrash(chunk)
       restored += chunk.length
       console.log(
@@ -369,7 +412,8 @@ async function restoreItems(requestId, args) {
         requestId,
         restored,
         `Restored ${restored} of ${total} items`,
-        "restoreItems"
+        "restoreItems",
+        { completedKeys: dedupKeys.slice(0, restored) }
       )
     }
 
@@ -377,7 +421,9 @@ async function restoreItems(requestId, args) {
     postResult("restoreItems", requestId, { restoredCount: total })
   } catch (error) {
     console.error("[GPD] restore error:", error)
-    postError("restoreItems", requestId, error)
+    postError("restoreItems", requestId, error, undefined, {
+      restoredKeys: (args?.dedupKeys || []).slice(0, restored)
+    })
   }
 }
 
@@ -395,12 +441,10 @@ function healthCheck(requestId) {
 }
 
 // ============================================================
-// Message listener
+// Bridge handshake and command listener
 // ============================================================
 
-window.addEventListener("message", async (event) => {
-  if (event.source !== window) return
-  const msg = event.data
+async function handleCommand({ data: msg }) {
   if (msg?.app !== GPD_APP_ID || msg?.action !== "gptkCommand") return
 
   const { command, requestId, args } = msg
@@ -419,9 +463,34 @@ window.addEventListener("message", async (event) => {
     case "healthCheck":
       healthCheck(requestId)
       break
+    case "cancel":
+      cancelledRequests.add(requestId)
+      break
     default:
       postError(command, requestId, `Unknown command: ${command}`)
   }
-})
+}
+
+function announceReady() {
+  window.postMessage({ app: GPD_APP_ID, action: "gptkReady" })
+}
+
+// Capture phase and stopImmediatePropagation keep the transferred port away
+// from page listeners registered without capture.
+window.addEventListener("message", (event) => {
+  if (event.source !== window || event.data?.app !== GPD_APP_ID) return
+  if (event.data.action === "gptkHello") {
+    if (!bridgePort) announceReady()
+  } else if (event.data.action === "gptkConnect") {
+    event.stopImmediatePropagation()
+    if (bridgePort || !event.ports[0]) return // only the first handshake counts
+    bridgePort = event.ports[0]
+    bridgePort.onmessage = handleCommand
+    send({ app: GPD_APP_ID, action: "gptkConnected" })
+  }
+}, true)
+
+announceReady()
 
 console.log("GPD: Command handler loaded")
+})()

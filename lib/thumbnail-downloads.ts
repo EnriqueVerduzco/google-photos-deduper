@@ -7,9 +7,21 @@ type ProgressCallback = (progress: DetectionProgress) => void
 
 const DEFAULT_THUMBNAIL_CONCURRENCY = 16
 const THUMBNAIL_FETCH_TIMEOUT_MS = 8000
-const THUMBNAIL_MAX_RETRIES = 2
-const THUMBNAIL_RETRY_BASE_MS = 100
+const THUMBNAIL_MAX_RETRIES = 3
+const THUMBNAIL_RETRY_BASE_MS = 500
+const MAX_RETRY_AFTER_MS = 30_000
+const MIN_THROTTLED_CONCURRENCY = 2
 const THUMB_HEIGHT = 200
+
+/** Retry-After as delta-seconds or an HTTP date, bounded; 0 when absent. */
+function retryAfterMs(response: Response): number {
+  const value = response.headers?.get("Retry-After")
+  if (!value) return 0
+  const ms = /^\d+$/.test(value.trim())
+    ? Number(value) * 1000
+    : Date.parse(value) - Date.now()
+  return ms > 0 ? Math.min(ms, MAX_RETRY_AFTER_MS) : 0
+}
 
 function waitForRetry(ms: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted()
@@ -85,14 +97,24 @@ export async function fetchThumbnails(
     }
   }
 
+  // Shared by all download workers once the server starts throttling.
+  let limit = concurrency
+  let pausedUntil = 0
+  let inFlight = 0
+
   const download = async (entry: { item: GpdMediaItem; index: number }) => {
     const url = buildThumbUrl(entry.item.thumb, { height: THUMB_HEIGHT })
     let lastFailure = "unknown error"
 
     for (let attempt = 0; attempt <= THUMBNAIL_MAX_RETRIES; attempt++) {
       signal?.throwIfAborted()
+      // Gate attempts, so retries respect the reduced limit too.
+      while (pausedUntil > Date.now() || inFlight >= limit)
+        await waitForRetry(Math.max(pausedUntil - Date.now(), 50), signal)
+      inFlight++
       metrics.attempts++
 
+      let retryDelay = THUMBNAIL_RETRY_BASE_MS * 2 ** attempt
       const attemptController = new AbortController()
       let timedOut = false
       const onCancel = () => attemptController.abort(signal?.reason)
@@ -121,6 +143,14 @@ export async function fetchThumbnails(
         lastFailure = `HTTP ${response.status}`
         void response.body?.cancel().catch(() => {})
         shouldRetry = response.status === 429 || response.status >= 500
+        if (shouldRetry)
+          retryDelay = Math.max(retryDelay, retryAfterMs(response))
+        if (response.status === 429 || response.status === 503) {
+          // Halve once per pause, not once per in-flight rejection.
+          if (pausedUntil <= Date.now())
+            limit = Math.max(MIN_THROTTLED_CONCURRENCY, Math.floor(limit / 2))
+          pausedUntil = Math.max(pausedUntil, Date.now() + retryDelay)
+        }
       } catch (error) {
         // A user cancellation takes precedence over timeout/network handling.
         signal?.throwIfAborted()
@@ -134,13 +164,14 @@ export async function fetchThumbnails(
         // failures and are eligible for a bounded retry.
         shouldRetry = true
       } finally {
+        inFlight--
         clearTimeout(timeoutId)
         signal?.removeEventListener("abort", onCancel)
       }
 
       if (!shouldRetry || attempt === THUMBNAIL_MAX_RETRIES) break
       metrics.retries++
-      await waitForRetry(THUMBNAIL_RETRY_BASE_MS * 2 ** attempt, signal)
+      await waitForRetry(retryDelay, signal)
     }
 
     metrics.failures++

@@ -1,6 +1,6 @@
 const DB_NAME = "gpd-smart-matches"
 const STORE = "buckets"
-const ALGORITHM_VERSION = 1
+const ALGORITHM_VERSION = 2
 
 export class SmartMatchCache {
   private constructor(private db: IDBDatabase) {}

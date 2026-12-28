@@ -35,6 +35,8 @@ const mockStorage = {
 
 vi.stubGlobal("chrome", { storage: { local: mockStorage } })
 
+const activeEntry = () => Object.values(store.scanLogActive as Record<string, any>)[0]
+
 beforeEach(() => {
   store = {}
   vi.clearAllMocks()
@@ -50,15 +52,9 @@ describe("ScanLogger", () => {
       const logger = new ScanLogger()
       await logger.start(5000)
 
-      expect(mockStorage.set).toHaveBeenCalledWith(
-        expect.objectContaining({
-          scanLogActive: expect.objectContaining({
-            totalItems: 5000,
-            candidates: 0,
-            cacheHits: 0,
-          }),
-        })
-      )
+      expect(Object.values(store.scanLogActive as object)).toMatchObject([
+        { totalItems: 5000, candidates: 0, cacheHits: 0 },
+      ])
     })
 
     it("commits a log entry and removes active key on finalize", async () => {
@@ -97,13 +93,10 @@ describe("ScanLogger", () => {
       await logger.start(3000)
       logger.updateInfo({ candidates: 1200, cacheHits: 800 })
 
-      // updateInfo is fire-and-forget; wait a tick for the microtask
-      await Promise.resolve()
-
-      const lastCall = mockStorage.set.mock.calls.at(-1)?.[0] as Record<string, unknown>
-      const active = lastCall?.["scanLogActive"] as Record<string, unknown>
-      expect(active?.candidates).toBe(1200)
-      expect(active?.cacheHits).toBe(800)
+      // updateInfo is fire-and-forget
+      await vi.waitFor(() =>
+        expect(activeEntry()).toMatchObject({ candidates: 1200, cacheHits: 800 })
+      )
     })
 
     it("is a no-op when called before start", () => {
@@ -119,9 +112,7 @@ describe("ScanLogger", () => {
       await logger.start(500)
       await logger.phaseComplete("fetchThumbnailsMs", 1234)
 
-      const lastCall = mockStorage.set.mock.calls.at(-1)?.[0] as Record<string, unknown>
-      const active = lastCall?.["scanLogActive"] as Record<string, unknown>
-      const timings = active?.["phaseTimings"] as Record<string, number>
+      const timings = activeEntry().phaseTimings
       expect(timings?.fetchThumbnailsMs).toBe(1234)
     })
 
@@ -222,13 +213,11 @@ describe("ScanLogger", () => {
         atPercent: 15,
       })
 
-      await Promise.resolve()
-
-      const lastCall = mockStorage.set.mock.calls.at(-1)?.[0] as Record<string, unknown>
-      const active = lastCall?.["scanLogActive"] as Record<string, unknown>
-      const estimates = active?.["stableEstimates"] as unknown[]
-      expect(estimates).toHaveLength(1)
-      expect(estimates[0]).toMatchObject({ phase: "computing_embeddings", atPercent: 15 })
+      await vi.waitFor(() =>
+        expect(activeEntry().stableEstimates).toMatchObject([
+          { phase: "computing_embeddings", atPercent: 15 },
+        ])
+      )
     })
   })
 })
@@ -347,4 +336,66 @@ it("includes Step 1 metrics in finished and recovered scan logs", async () => {
   await logger.recordMediaFetch(metrics, 1002)
   await new ScanLogger().recoverStale()
   expect((store.scanLogs as any[]).at(-1)).toMatchObject({ status: "killed_by_reload", mediaFetch: metrics })
+})
+
+// ============================================================
+// Several app tabs
+// ============================================================
+
+/** Minimal Web Locks: exclusive, FIFO, with ifAvailable. */
+function fakeLocks() {
+  const tails = new Map<string, Promise<unknown>>()
+  const held = new Map<string, number>()
+  return {
+    request(name: string, options: any, callback?: any) {
+      const run = callback ?? options
+      if (callback && options.ifAvailable && held.get(name)) return Promise.resolve(run(null))
+      held.set(name, (held.get(name) ?? 0) + 1)
+      const result = (tails.get(name) ?? Promise.resolve())
+        .then(() => run({ name }))
+        .finally(() => held.set(name, held.get(name)! - 1))
+      tails.set(name, result.catch(() => {}))
+      return result
+    },
+  }
+}
+
+describe.each([
+  ["with Web Locks", true],
+  ["without Web Locks", false],
+])("several tabs %s", (_, withLocks) => {
+  beforeEach(() => {
+    sessionStorage.clear()
+    vi.stubGlobal("navigator", withLocks ? { locks: fakeLocks() } : {})
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.stubGlobal("chrome", { storage: { local: mockStorage } })
+  })
+
+  it("leaves another tab's live scan alone", async () => {
+    const first = new ScanLogger()
+    await first.start(10, undefined, "one")
+    sessionStorage.clear() // a different tab
+    const second = new ScanLogger()
+    await second.recoverStale()
+    expect(store.scanLogs).toBeUndefined()
+    await second.start(20, undefined, "two")
+    await Promise.all([first.finalize("complete"), second.finalize("complete")])
+    expect((store.scanLogs as any[]).map((e) => [e.totalItems, e.status])).toEqual([
+      [10, "complete"],
+      [20, "complete"],
+    ])
+    expect(store.scanLogActive).toBeUndefined()
+  })
+})
+
+it("recovers an entry saved in the old unscoped format", async () => {
+  store.scanLogActive = {
+    startedAt: Date.now(), totalItems: 7, candidates: 0, cacheHits: 0,
+    phaseTimings: {}, stableEstimates: [],
+  }
+  await new ScanLogger().recoverStale()
+  expect(store.scanLogs).toMatchObject([{ totalItems: 7, status: "killed_by_reload" }])
+  expect(store.scanLogActive).toBeUndefined()
 })

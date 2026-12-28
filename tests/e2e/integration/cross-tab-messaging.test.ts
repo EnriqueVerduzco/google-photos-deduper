@@ -6,8 +6,8 @@
  *
  *   App Tab → chrome.runtime.sendMessage
  *     → Service Worker → chrome.tabs.sendMessage
- *       → Bridge content script → window.postMessage
- *         → GPTK stub (replies via window.postMessage)
+ *       → Bridge content script → private MessagePort
+ *         → GPTK stub (replies over the port)
  *       → Bridge content script → chrome.runtime.sendMessage
  *     → Service Worker → chrome.tabs.sendMessage
  *   → App Tab (receives result)

@@ -4,7 +4,10 @@ import {
   readEmbeddings,
   writeEmbeddings
 } from "./embedding-store"
-import { EmbeddingWorkerPool } from "./embedding-worker-pool"
+import {
+  EMBEDDING_MODEL_ID,
+  EmbeddingWorkerPool
+} from "./embedding-worker-pool"
 import type { EmbeddingInput } from "./embedding-worker-pool"
 import type { ScanLogger } from "./scan-log"
 import { fetchThumbnails } from "./thumbnail-downloads"
@@ -22,6 +25,8 @@ export async function prepareEmbeddings(
   cacheHits: number
   fetchThumbnailsMs: number
   computeEmbeddingsMs: number
+  /** Items left out because the thumbnail or the embedding failed. */
+  skipped: number
 }> {
   signal?.throwIfAborted()
   const db = await openEmbeddingStore()
@@ -35,16 +40,23 @@ export async function prepareEmbeddings(
   try {
     signal?.throwIfAborted()
     const cacheStarted = performance.now()
-    const cached = await readEmbeddings(
-      db,
-      items.map((item) => item.mediaKey)
-    )
+    // Vectors from different models must never be compared with each other.
+    const cacheKey = (item: GpdMediaItem) =>
+      `${EMBEDDING_MODEL_ID}:${item.mediaKey}`
+    const cached = await readEmbeddings(db, items.map(cacheKey))
     await logger?.phaseComplete(
       "loadCachedEmbeddingsMs",
       Math.round(performance.now() - cacheStarted)
     )
     signal?.throwIfAborted()
-    const cacheHits = items.filter((item) => cached.has(item.mediaKey)).length
+    const cachedMediaKeys = new Set(
+      items
+        .filter((item) => cached.has(cacheKey(item)))
+        .map((item) => item.mediaKey)
+    )
+    const cacheHits = items.filter((item) =>
+      cachedMediaKeys.has(item.mediaKey)
+    ).length
     logger?.updateInfo({ candidates: items.length, cacheHits })
     const newEmbeddings = new Map<number, Float32Array>()
     if (cacheHits < items.length)
@@ -71,7 +83,7 @@ export async function prepareEmbeddings(
         const records = output.map(({ localIdx, embedding }) => {
           const vector = new Float32Array(embedding)
           newEmbeddings.set(localIdx, vector)
-          return { key: items[localIdx].mediaKey, embedding: vector }
+          return { key: cacheKey(items[localIdx]), embedding: vector }
         })
         await writeEmbeddings(db, records)
         controller.signal.throwIfAborted()
@@ -88,7 +100,7 @@ export async function prepareEmbeddings(
     const startedAt = performance.now()
     await fetchThumbnails(
       items,
-      new Set(cached.keys()),
+      cachedMediaKeys,
       onProgress,
       controller.signal,
       logger,
@@ -125,7 +137,7 @@ export async function prepareEmbeddings(
     const embeddings: Float32Array[] = [],
       validIndices: number[] = []
     items.forEach((item, index) => {
-      const embedding = cached.get(item.mediaKey) ?? newEmbeddings.get(index)
+      const embedding = cached.get(cacheKey(item)) ?? newEmbeddings.get(index)
       if (embedding) {
         embeddings.push(embedding)
         validIndices.push(index)
@@ -137,7 +149,8 @@ export async function prepareEmbeddings(
       validIndices,
       cacheHits,
       fetchThumbnailsMs,
-      computeEmbeddingsMs
+      computeEmbeddingsMs,
+      skipped: items.length - validIndices.length
     }
   } catch (error) {
     controller.abort(error)

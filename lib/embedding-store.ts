@@ -89,8 +89,14 @@ export async function writeEmbeddings(
       const store = tx.objectStore(STORE)
       for (const { key, embedding } of records)
         store.put(embedding.slice().buffer, key)
-      tx.oncomplete = tx.onerror = tx.onabort = () => resolve()
-    } catch {
+      const failed = () => {
+        console.warn("[GPD] embedding cache write failed", tx.error)
+        resolve()
+      }
+      tx.oncomplete = () => resolve()
+      tx.onabort = failed
+    } catch (error) {
+      console.warn("[GPD] embedding cache write failed", error)
       resolve()
     }
   })

@@ -21,10 +21,18 @@ export interface LaunchAppMessage extends BaseMessage {
 
 export interface HealthCheckMessage extends BaseMessage {
   action: "healthCheck";
+  /** Echoed in the result so late answers can be told apart. */
+  requestId?: string;
+}
+
+/** Sent by the bridge when the Google Photos document is unloading. */
+export interface GpPageGoneMessage extends BaseMessage {
+  action: "gpPageGone";
 }
 
 export interface HealthCheckResultMessage extends BaseMessage {
   action: "healthCheck.result";
+  requestId?: string;
   success: boolean;
   hasGptk: boolean;
   accountEmail?: string;
@@ -186,6 +194,11 @@ export interface GptkProgressMessage extends BaseMessage {
    * through the library the fetch has reached.
    */
   oldestTakenAt?: number;
+  /**
+   * Trash/restore: every key confirmed done so far (media keys for trash,
+   * dedup keys for restore). Cumulative, so a lost message costs nothing.
+   */
+  completedKeys?: string[];
 }
 
 export interface GptkLogMessage extends BaseMessage {
@@ -202,6 +215,7 @@ export type AppMessage =
   | LaunchAppMessage
   | HealthCheckMessage
   | HealthCheckResultMessage
+  | GpPageGoneMessage
   | ScanLibraryMessage
   | ScanProgressMessage
   | ScanResultMessage
@@ -265,9 +279,14 @@ export interface StoredState {
     // may have missed duplicates spanning a split. Absent on results saved
     // before this was recorded.
     bucketsSplit?: number;
+    // Photos left out of comparison (thumbnail or embedding failed)
+    skipped?: number;
+    // Identifies these results; selections apply only to the matching id
+    resultsId?: string;
     accountEmail?: string;
   };
   selections?: {
+    resultsId?: string;
     selectedGroupIds: string[];
     keptOverrides: Record<string, string[]>;
   };

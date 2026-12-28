@@ -40,3 +40,19 @@ it("falls back when persistent caching is unavailable", async () => {
   vi.stubGlobal("indexedDB", undefined)
   expect(await SmartMatchCache.open()).toBeNull()
 })
+
+it("does not reuse entries written by the chaining matcher", async () => {
+  const cache = (await SmartMatchCache.open())!
+  const rows = [new Float32Array([1, 0])]
+  const header = new TextEncoder().encode(
+    JSON.stringify([1, "0.99", ["a"], [2]])
+  )
+  const bytes = new Uint8Array(header.length + rows[0].byteLength)
+  bytes.set(header)
+  bytes.set(new Uint8Array(rows[0].buffer), header.length)
+  const oldKey = Buffer.from(
+    await crypto.subtle.digest("SHA-256", bytes)
+  ).toString("hex")
+  expect(await cache.fingerprint(["a"], rows, 0.99)).not.toBe(oldKey)
+  cache.close()
+})
